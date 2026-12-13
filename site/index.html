@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ormma | Private local search and citations for your Mac</title>
+  <meta name="description" content="Ask questions across your local PDFs, notes, exported emails, saved web articles, and transcripts on macOS. Inline clickable citations, honest abstention, encrypted local index, and opt-in MCP for Claude & Cursor, running entirely on your Mac.">
+  <meta name="theme-color" content="#FAF7F2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#13110F" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="canonical" href="https://ormma.app/">
+  <meta property="og:title" content="Ormma | Private local search for your Mac">
+  <meta property="og:description" content="Search your Mac's PDFs, notes, exported emails, and transcripts locally with exact citations and no cloud uploads.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ormma.app/">
+  <meta property="og:image" content="https://ormma.app/og-card.svg">
+  <meta name="twitter:card" content="summary_large_image">
+  <script>
+    (function () {
+      var d = document.documentElement;
+      d.classList.add("js-ready");
+      try {
+        var t = localStorage.getItem("ormma-theme");
+        if (t === "light" || t === "dark") d.setAttribute("data-theme", t);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <nav aria-label="Primary">
+    <div class="container nav-inner">
+      <a class="brand" href="index.html">
+        <span class="mark" aria-hidden="true"><span></span><span></span><span></span></span>
+        Ormma
+      </a>
+      <div class="nav-links">
+        <a href="#capabilities">Capabilities</a>
+        <a href="#architecture">How It Works</a>
+        <a href="#verify">Verify</a>
+        <a href="#pricing">Pricing</a>
+        <a href="security.html">Security</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </div>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme">☾</button>
+        <a class="nav-cta" href="#download">Download Free Trial</a>
+        <button id="mobile-menu-btn" class="mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Open menu">☰</button>
+      </div>
+    </div>
+    <div id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation">
+      <a href="#capabilities">Capabilities</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#verify">Verify in Terminal</a>
+      <a href="#pricing">Pricing</a>
+      <a href="security.html">Security</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="terms.html">Terms &amp; Refunds</a>
+    </div>
+  </nav>
+
+  <main id="main-content">
+    <header class="hero">
+      <div class="container">
+        <div class="eyebrow">
+          <span class="status-dot" aria-hidden="true"></span>
+          100% On-Device · macOS 15+ · Universal Apple Silicon &amp; Intel
+        </div>
+        <h1>Ask your local files. Get the <em>exact page</em>, or &ldquo;not found.&rdquo;</h1>
+        <p class="lead">
+          Point Ormma at folders of PDFs, Markdown notes, saved web pages, exported emails, and transcripts.
+          It returns cited passages locally in about a tenth of a second, stays offline, and needs no local LLM download.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#download">Download Free Trial</a>
+          <a class="btn" href="#pricing">Buy Once · $39</a>
+        </div>
+        <p class="meta-note">Free trial up to 250 files · No account or subscription · No tracking</p>
+
+        <!-- Interactive Live Mini-Ormma Workbench -->
+        <div class="workbench-wrap" aria-label="Interactive Ormma workspace preview">
+          <div class="scenario-bar-outer">
+            <span class="scenario-label" id="scenario-bar-label">Try interactive preview:</span>
+            <div class="scenario-pills" role="tablist" aria-labelledby="scenario-bar-label">
+              <button class="scenario-pill" id="tab-citation" role="tab" aria-selected="true" aria-controls="wb-canvas" data-scenario="citation" type="button">
+                1. Exact PDF Citation
+              </button>
+              <button class="scenario-pill" id="tab-abstention" role="tab" aria-selected="false" aria-controls="wb-canvas" data-scenario="abstention" tabindex="-1" type="button">
+                2. Honest Abstention
+              </button>
+              <button class="scenario-pill" id="tab-mcp" role="tab" aria-selected="false" aria-controls="wb-canvas" data-scenario="mcp" tabindex="-1" type="button">
+                3. Governed MCP Log
+              </button>
+            </div>
+          </div>
+
+          <div class="mac-window">
+            <div class="mac-titlebar">
+              <div class="traffic-lights" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div class="mac-window-title" id="wb-window-title">Ormma · Personal Library</div>
+              <div class="mac-window-badge" id="wb-window-badge">Offline · 0 sockets</div>
+            </div>
+            <div class="mac-grid">
+              <aside class="mac-sidebar" aria-label="Indexed library folders">
+                <div class="sidebar-section">Library</div>
+                <button class="sidebar-item active" data-side="all" type="button">
+                  <span>All Files</span><span class="sidebar-count">642</span>
+                </button>
+                <button class="sidebar-item" data-side="work" type="button">
+                  <span>Work Notes</span><span class="mcp-tag on">MCP ON</span>
+                </button>
+                <button class="sidebar-item" data-side="home" type="button">
+                  <span>Home &amp; Manuals</span><span class="mcp-tag off">OFF</span>
+                </button>
+                <button class="sidebar-item" data-side="taxes" type="button">
+                  <span>Personal Taxes</span><span class="mcp-tag off">OFF</span>
+                </button>
+
+                <div class="sidebar-section sidebar-section-spaced">File Types</div>
+                <div class="sidebar-item"><span>PDFs</span><span class="sidebar-count">184</span></div>
+                <div class="sidebar-item"><span>Notes</span><span class="sidebar-count">312</span></div>
+                <div class="sidebar-item"><span>Emails</span><span class="sidebar-count">98</span></div>
+                <div class="sidebar-item"><span>Transcripts</span><span class="sidebar-count">48</span></div>
+              </aside>
+
+              <div class="mac-canvas" id="wb-canvas" role="tabpanel" aria-labelledby="tab-citation"></div>
+              <aside class="mac-inspector" id="wb-inspector" aria-label="Source Inspector"></aside>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="proof-strip">
+      <div class="container proof-grid">
+        <div class="proof-stat">
+          <strong>0 sockets</strong>
+          <span>No background network calls</span>
+        </div>
+        <div class="proof-stat">
+          <strong>~100 ms</strong>
+          <span>Median answer on Intel Mac</span>
+        </div>
+        <div class="proof-stat">
+          <strong>12+ formats</strong>
+          <span>PDFs (+ OCR), Markdown, DOCX, HTML, EML, VTT</span>
+        </div>
+        <div class="proof-stat">
+          <strong>~6 MB download</strong>
+          <span>Native Swift universal DMG (~19 MB installed)</span>
+        </div>
+      </div>
+    </div>
+
+    <section id="capabilities">
+      <div class="container">
+        <div class="section-kicker">Why Ormma</div>
+        <h2>Every answer links to the source.</h2>
+        <p class="section-sub">
+          Search across your own folders without uploading them to a cloud server, paying a monthly fee, or guessing where an answer came from.
+        </p>
+
+        <div class="bento">
+          <article class="bento-card wide reveal">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6z"/><path d="M9 13h6"/><path d="M9 16h4"/></svg>
+              </div>
+              <h3>Mixed local formats, strictly read-only</h3>
+              <p>
+                Index Obsidian vaults, PDFs, exported emails, saved web pages, and transcripts in place. Scanned PDFs are OCR&rsquo;d automatically on your Mac.
+              </p>
+            </div>
+            <div class="format-ribbon" aria-label="Supported file extensions">
+              <span class="format-chip">.md</span>
+              <span class="format-chip">.txt</span>
+              <span class="format-chip">.pdf + OCR</span>
+              <span class="format-chip">.html</span>
+              <span class="format-chip">.webarchive</span>
+              <span class="format-chip">.eml</span>
+              <span class="format-chip">.emlx</span>
+              <span class="format-chip">.vtt</span>
+              <span class="format-chip">.srt</span>
+              <span class="format-chip">.rtf</span>
+              <span class="format-chip">.rtfd</span>
+              <span class="format-chip">.docx</span>
+            </div>
+          </article>
+
+          <article class="bento-card reveal">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+              </div>
+              <h3>One-click Source Inspector</h3>
+              <p>
+                Click any <code>[1]</code> citation or press <code>⌘1–⌘4</code> to jump straight to the exact PDF page, line range, email, or timestamp.
+              </p>
+            </div>
+          </article>
+
+          <article class="bento-card half reveal">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
+              </div>
+              <h3>Says &ldquo;not found&rdquo; instead of bluffing</h3>
+              <p>
+                Ormma keeps separate items in the same file apart. When your files don&rsquo;t answer the question, it says so honestly.
+              </p>
+            </div>
+          </article>
+
+          <article class="bento-card half reveal">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M7 10l5-5 5 5"/><path d="M17 14l-5 5-5-5"/></svg>
+              </div>
+              <h3>Per-folder MCP for Claude &amp; Cursor</h3>
+              <p>
+                Every folder starts <strong>off by default</strong>. Opt in specific folders for read-only assistant queries, with relative paths and an encrypted local access log.
+              </p>
+            </div>
+            <div class="mini-perm-list" aria-hidden="true">
+              <span class="mini-perm-pill">Work Notes <span class="mcp-tag on">MCP ON</span></span>
+              <span class="mini-perm-pill">Personal Taxes <span class="mcp-tag off">OFF</span></span>
+              <span class="mini-perm-pill">Mail Archive <span class="mcp-tag off">OFF</span></span>
+            </div>
+          </article>
+
+          <article class="bento-card reveal">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+              </div>
+              <h3>Encrypted local index</h3>
+              <p>
+                Extracted text, titles, history, and access logs stay encrypted on disk and excluded from Time Machine backups. <a href="security.html">Technical details →</a>
+              </p>
+            </div>
+          </article>
+
+          <article class="bento-card wide reveal">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              </div>
+              <h3>Fast out of the box, no model download</h3>
+              <p>
+                Works immediately with Apple&rsquo;s built-in on-device ranking, with no gigabyte downloads. Optionally connect local Ollama on <code>127.0.0.1</code> for quote-checked summaries.
+              </p>
+            </div>
+            <div class="speed-bars" aria-label="Measured local response latency on Intel Core i9 Mac">
+              <div class="speed-row">
+                <span class="speed-label">Ormma on-device (median, 100k passages)</span>
+                <div class="speed-track"><div class="speed-fill fast"></div></div>
+                <span class="speed-val fast">~110 ms</span>
+              </div>
+              <div class="speed-row">
+                <span class="speed-label">Optional local Ollama</span>
+                <div class="speed-track"><div class="speed-fill slow"></div></div>
+                <span class="speed-val">~3–5 s</span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="alt-bg">
+      <div class="container">
+        <div class="section-kicker">How It Works</div>
+        <h2>Untrusted files stay in a locked-down sandbox.</h2>
+        <p class="section-sub">
+          PDFs, emails, and saved web pages are parsed in an isolated helper with no network access, stripped of hidden text, and encrypted before saving.
+        </p>
+
+        <div class="arch-diagram reveal">
+          <div class="arch-flow">
+            <div class="arch-node">
+              <span class="arch-node-badge">Read-Only</span>
+              <h4>Your Local Folders</h4>
+              <p>Files stay untouched on disk. Escaping symlinks are skipped.</p>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">→</div>
+            <div class="arch-node sandbox">
+              <span class="arch-node-badge">Isolated Helper</span>
+              <h4>Sandboxed Parser</h4>
+              <p>Zero network or folder permissions. Crashes fail closed safely.</p>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">→</div>
+            <div class="arch-node">
+              <span class="arch-node-badge">Encrypted</span>
+              <h4>Local Index</h4>
+              <p>Encrypted text and search tokens on disk, excluded from backups.</p>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">→</div>
+            <div class="arch-node">
+              <span class="arch-node-badge">Cited Output</span>
+              <h4>App &amp; Opt-In MCP</h4>
+              <p>Clickable page citations, honest &ldquo;not found,&rdquo; and audited assistant access.</p>
+            </div>
+          </div>
+
+          <div class="cloud-wall">
+            <span>✓ Runs locally on your Mac. No accounts, telemetry, cloud index, or license server.</span>
+            <a href="security.html">Read technical Security Architecture →</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="verify">
+      <div class="container">
+        <div class="section-kicker">Verify It Yourself</div>
+        <h2>Check the privacy claims in Terminal.</h2>
+        <p class="section-sub">
+          Install Ormma and run these commands on your own Mac to inspect its network sockets, database, and sandbox entitlements.
+        </p>
+
+        <div class="terminal-card reveal">
+          <div class="terminal-top">
+            <div class="term-tabs" role="tablist" aria-label="Verification commands">
+              <button class="term-tab" id="term-tab-network" role="tab" aria-selected="true" aria-controls="term-panel" data-term="network" type="button">1. Network Sockets</button>
+              <button class="term-tab" id="term-tab-encryption" role="tab" aria-selected="false" aria-controls="term-panel" data-term="encryption" tabindex="-1" type="button">2. Encrypted Index</button>
+              <button class="term-tab" id="term-tab-sandbox" role="tab" aria-selected="false" aria-controls="term-panel" data-term="sandbox" tabindex="-1" type="button">3. XPC Sandbox</button>
+            </div>
+            <button class="copy-cmd-btn" id="copy-cmd-btn" type="button">Copy Command</button>
+          </div>
+          <div class="terminal-body" id="term-panel" role="tabpanel" aria-labelledby="term-tab-network">
+            <div class="term-comment" id="term-comment" hidden></div>
+            <div class="term-line">
+              <span class="term-prompt" aria-hidden="true">$</span>
+              <span class="term-cmd" id="term-cmd"></span>
+            </div>
+            <div class="term-output" id="term-output"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pricing" class="alt-bg">
+      <div class="container">
+        <div class="section-kicker">Pricing</div>
+        <h2>Sold once. Works offline forever.</h2>
+        <p class="section-sub">
+          Your files stay on your disk and search runs on your Mac, so there is no server bill to pass along as a subscription.
+        </p>
+
+        <div class="pricing-grid reveal">
+          <div class="price-card" id="download">
+            <div>
+              <h3 class="price-card-title">Offline Trial</h3>
+              <div class="price-tag">Free <span>first 250 files, all features</span></div>
+              <p class="price-card-desc">
+                Index up to 250 files with every feature unlocked, or start right away with the built-in 6-file sample library.
+              </p>
+              <ul class="price-list">
+                <li>Up to 250 indexed files, no time limit</li>
+                <li>Full inline citations &amp; live Source Inspector</li>
+                <li>Per-folder MCP server + optional local Ollama</li>
+                <li>No account, email, or credit card required</li>
+              </ul>
+            </div>
+            <div>
+              <a class="btn" href="Ormma-1.0.0.dmg">Download Free Trial</a>
+              <div class="download-meta">~6 MB download (~19 MB installed) · macOS 15+ Universal</div>
+            </div>
+          </div>
+
+          <div class="price-card featured">
+            <span class="price-badge">One-Time Purchase</span>
+            <div>
+              <h3 class="price-card-title">Personal License</h3>
+              <div class="price-tag">$39 <span>once · up to 3 Macs you own</span></div>
+              <p class="price-card-desc">
+                Pay once, receive a signed <code>.ormmalicense</code> file by email, and drop it onto Ormma. For use on up to 3 Macs you own, verified offline.
+              </p>
+              <ul class="price-list">
+                <li>Unlimited indexed files &amp; folders</li>
+                <li>All Ormma 1.x updates included</li>
+                <li>Offline license file, no account or license server</li>
+                <li>14-day no-questions-asked refund</li>
+              </ul>
+            </div>
+            <div>
+              <a class="btn btn-primary" href="https://ormma.app/buy">Buy Once · $39</a>
+              <div class="download-meta">Instant .ormmalicense delivery · 14-day refund</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq">
+      <div class="container">
+        <div class="section-kicker">Questions</div>
+        <h2>Common questions.</h2>
+        <p class="section-sub">Details on supported formats, MCP data flow, system requirements, and updates.</p>
+
+        <div class="faq-list reveal">
+          <details class="faq-item" open>
+            <summary>How is Ormma different from Spotlight, Obsidian, or Claude Projects?</summary>
+            <div class="faq-body">
+              Spotlight finds filenames; Obsidian covers Markdown; Claude Projects requires uploading files to the cloud. Ormma leaves mixed folders in place on your Mac, answers with exact page and line citations, and gives Claude and Cursor opt-in read-only access.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>What email and transcript formats are supported in v1.0?</summary>
+            <div class="faq-body">
+              Ormma indexes exported emails (<code>.eml</code>, <code>.emlx</code>) and subtitle transcripts (<code>.vtt</code>, <code>.srt</code>) alongside <code>.md</code>, <code>.txt</code>, <code>.pdf</code> (with OCR), <code>.html</code>, <code>.webarchive</code>, <code>.rtf</code>, <code>.rtfd</code>, and <code>.docx</code>. Live Mail.app database reading and audio transcription are intentionally left out of v1.0.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>If I connect Claude Desktop or Cursor via MCP, does data leave my Mac?</summary>
+            <div class="faq-body">
+              Yes, for folders you explicitly enable, and Ormma warns you first. Every folder starts off. Shared folders return only the requested passages with relative paths, withhold prompt-injected passages, and record every call in an encrypted local access log.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Why macOS 15 Sequoia or later?</summary>
+            <div class="faq-body">
+              Ormma is built in native Swift using macOS 15 SwiftUI inspector APIs and Apple&rsquo;s built-in on-device language and Vision frameworks, keeping the universal download around <strong>6 MB</strong> (~19 MB installed) without Electron or Python.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>How do updates work without background network calls?</summary>
+            <div class="faq-body">
+              Ormma never checks automatically. Clicking <strong>Help → Check for Updates…</strong> fetches a signed <code>version.json</code> manifest from <code>ormma.app</code> (standard HTTPS request without cookies, device IDs, or library data) and verifies its signature offline before offering a download.
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>© 2026 Ormma · Native Swift for macOS 15+ · No cookies or trackers on this site.</div>
+      <div class="footer-links">
+        <a href="privacy.html">Privacy</a>
+        <a href="security.html">Security</a>
+        <a href="terms.html">Terms &amp; Refunds</a>
+        <a href="mailto:support@ormma.app">support@ormma.app</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

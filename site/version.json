@@ -1,0 +1,7 @@
+{
+  "version": "1.0.0",
+  "releasedAt": "2026-12-10",
+  "minimumMacOS": "15.0",
+  "downloadURL": "https://ormma.app/Ormma-1.0.0.dmg",
+  "notes": "Ormma 1.0.0: Initial universal release for macOS 15+ (Apple Silicon & Intel)."
+}

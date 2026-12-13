@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Security &amp; Verification | Ormma</title>
+  <meta name="description" content="Ormma security architecture and Terminal verification commands: AES-256-GCM encrypted SQLite, HMAC blind FTS5, App-Sandboxed XPC parser, and read-only MCP.">
+  <meta name="theme-color" content="#FAF7F2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#13110F" media="(prefers-color-scheme: dark)">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <script>
+    (function () {
+      var d = document.documentElement;
+      d.classList.add("js-ready");
+      try {
+        var t = localStorage.getItem("ormma-theme");
+        if (t === "light" || t === "dark") d.setAttribute("data-theme", t);
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <nav aria-label="Primary">
+    <div class="container nav-inner">
+      <a class="brand" href="index.html">
+        <span class="mark" aria-hidden="true"><span></span><span></span><span></span></span>
+        Ormma
+      </a>
+      <div class="nav-links">
+        <a href="index.html#capabilities">Capabilities</a>
+        <a href="index.html#architecture">How It Works</a>
+        <a href="index.html#verify">Verify</a>
+        <a href="index.html#pricing">Pricing</a>
+        <a href="security.html" aria-current="page">Security</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+      </div>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle color theme">☾</button>
+        <a class="nav-cta" href="index.html#download">Download Free Trial</a>
+        <button id="mobile-menu-btn" class="mobile-menu-btn" type="button" aria-expanded="false" aria-controls="mobile-nav" aria-label="Open menu">☰</button>
+      </div>
+    </div>
+    <div id="mobile-nav" class="mobile-nav" aria-label="Mobile navigation">
+      <a href="index.html">Home</a>
+      <a href="security.html" aria-current="page">Security</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="terms.html">Terms &amp; Refunds</a>
+    </div>
+  </nav>
+
+  <main id="main-content" class="container prose">
+    <div class="section-kicker">Verifiable Security</div>
+    <h1>Security &amp; Independent Verification</h1>
+    <p>Ormma treats local documents, emails, and saved web pages as untrusted input. Below is how each boundary works, along with commands to verify it yourself.</p>
+
+    <h2>Architecture Guarantees</h2>
+    <ul>
+      <li><strong>AES-256-GCM at rest + blind FTS5</strong>: Document text, titles, authors, locators, and history are encrypted using Apple CryptoKit with a 256-bit local key (<code>0600</code>, atomic <code>O_CREAT|O_EXCL</code>, plus encrypted key-canary validation). Full-text search indexes only keyed HMAC-SHA256 stemmed tokens and blind scope tokens inside contentless SQLite FTS5 with <code>PRAGMA secure_delete = ON</code> and FTS5 <code>secure-delete</code> enabled.</li>
+      <li><strong>App-Sandboxed XPC Parser</strong>: <code>OrmmaParser.xpc</code> runs with <code>com.apple.security.app-sandbox = true</code>, no network or filesystem entitlements, zero <code>CFNetwork</code> linkage, and reads only an already-opened read-only <code>FileHandle</code>. On crash or timeout (30s cap), Ormma fails closed and never falls back to unsandboxed parsing.</li>
+      <li><strong>Hidden-text &amp; Prompt-Injection Defenses</strong>: Strips CSS-hidden HTML elements (including CSS comments, entity-encoded styles, <code>!important</code>, white/transparent text, <code>clip-path</code>, off-screen positioning, <code>height:0; overflow:hidden</code>, and HTML <code>hidden</code> attributes), filters invisible PDF text (render mode 3, white-on-white, micro-fonts), and withholds any passage containing a prompt-injection directive (including zero-width Unicode obfuscations) as a whole in both the app and MCP server.</li>
+      <li><strong>ZIP-Bomb &amp; Symlink Containment</strong>: Inspects DOCX ZIP central directories before opening (rejecting missing EOCD, spoofed sizes, ZIP64, &gt;25 MB expansion, &gt;2,000 entries, or &gt;80× ratio) and skips symlinks escaping the chosen folder root.</li>
+      <li><strong>Governed Read-Only MCP</strong>: <code>ormma-mcp</code> opens SQLite strictly read-only, enforces per-folder opt-in (off by default), restricts <code>read_passage</code> to session-returned chunks, returns relative paths only, and writes every audit entry AES-256-GCM encrypted via POSIX <code>O_APPEND</code> to <code>mcp-audit.jsonl</code>.</li>
+      <li><strong>Signed Manual Updates</strong>: Checking for updates verifies an Ed25519 signature over <code>version.json</code> using a dedicated update public key separate from the license key, rejects any download URL outside <code>https://ormma.app/</code>, and displays the DMG SHA-256 checksum.</li>
+    </ul>
+
+    <h2>Threat Model Note: Local Key File</h2>
+    <p>Ormma stores its 256-bit key in <code>index.sqlite.key</code> (mode <code>0600</code>, excluded from Time Machine backups) rather than the macOS Keychain so the separate <code>ormma-mcp</code> helper can run headlessly without triggering repeated Keychain password dialogs. This design complements macOS FileVault: it prevents plaintext leaks in <code>strings</code>, Spotlight, accidental backups, or copied index files, while assuming your macOS user account itself is trusted.</p>
+
+    <h2>Verify on Your Mac</h2>
+    <pre><code># Confirm Ormma opens no network sockets
+lsof -i -a -p "$(pgrep -x Ormma)"
+
+# Put "ORMMA_CANARY" in an indexed note first, then confirm no plaintext appears in index.sqlite
+strings ~/Library/Application\ Support/Ormma/index.sqlite | grep -i "ORMMA_CANARY"
+
+# Verify Hardened Runtime signatures, XPC sandbox entitlements, and zero CFNetwork linkage
+codesign --verify --deep --strict --verbose=2 /Applications/Ormma.app
+codesign -d --entitlements :- /Applications/Ormma.app/Contents/XPCServices/OrmmaParser.xpc
+otool -L /Applications/Ormma.app/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser | grep -i CFNetwork</code></pre>
+
+    <h2>Vulnerability Disclosure</h2>
+    <p>Report security issues to <a href="mailto:security@ormma.app">security@ormma.app</a>. We acknowledge within 48 hours.</p>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>© 2026 Ormma · No cookies or trackers.</div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms &amp; Refunds</a>
+        <a href="mailto:support@ormma.app">support@ormma.app</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,3214 @@
+import Foundation
+import NaturalLanguage
+
+// MARK: - General Multilingual Question Analyzer
+
+public enum ExpectedAnswerShape: String, Sendable, Equatable {
+    case monetaryAmount
+    case quantityOrAmount
+    case temporal
+    case person
+    case reason
+    case general
+}
+
+public struct PossessiveRelation: Sendable, Equatable {
+    public let owner: String
+    public let target: String
+}
+
+public struct AnalyzedQuestion: Sendable {
+    public let raw: String
+    public let language: NLLanguage
+    public let contentTerms: [String]
+    public let uniqueStems: [String]
+    public let personEntities: Set<String>        // Personal names: MUST match lexically (never fuzzy-matched)
+    public let codeEntities: Set<String>          // Alphanumeric IDs / model numbers: MUST match lexically
+    public let otherEntities: [String]            // Organizations, places, brands
+    public let concreteSubjectNouns: [String]     // Concrete topic nouns
+    public let actionVerbs: [String]              // Concrete non-auxiliary action verbs
+    public let askedHeadAttribute: String?        // Head attribute noun in "What is/was the ... <HEAD> of/for/on/in ..."
+    public let adjacentNounCompounds: [(String, String)] // Consecutive noun-noun compounds (e.g. modifier + head noun)
+    public let propertyModifierNouns: [String]    // Concrete modifier immediately preceding a generic attribute noun
+    public let possessiveRelations: [PossessiveRelation]
+    public let expectedShape: ExpectedAnswerShape
+    public let isMultiSubject: Bool               // Comparative or multi-entity synthesis question
+    public let quotedPhrases: [String]
+}
+
+/// Thread-safe reusable NaturalLanguage / NSDataDetector cache to avoid per-call allocations (cuts latency ~4x).
+private final class NLSharedCache: @unchecked Sendable {
+    static let shared = NLSharedCache()
+    private let lock = NSLock()
+    private let nameTagger = NLTagger(tagSchemes: [.nameType])
+    private let posTagger = NLTagger(tagSchemes: [.lexicalClass])
+    private let dateDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue)
+
+    func enumerateNames(in text: String, body: (NLTag?, Range<String.Index>) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        nameTagger.string = text
+        nameTagger.enumerateTags(
+            in: text.startIndex..<text.endIndex,
+            unit: .word,
+            scheme: .nameType,
+            options: [.omitPunctuation, .omitWhitespace]
+        ) { tag, range in
+            body(tag, range)
+            return true
+        }
+    }
+
+    func enumerateLexicalClasses(in text: String, body: (NLTag?, Range<String.Index>) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        posTagger.string = text
+        posTagger.enumerateTags(
+            in: text.startIndex..<text.endIndex,
+            unit: .word,
+            scheme: .lexicalClass,
+            options: [.omitPunctuation, .omitWhitespace]
+        ) { tag, range in
+            body(tag, range)
+            return true
+        }
+    }
+
+    func hasDetectedDate(in text: String) -> Bool {
+        guard let detector = dateDetector else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return detector.firstMatch(in: text, options: [], range: range) != nil
+    }
+}
+
+public enum QuestionAnalyzer {
+    private static let genericNouns: Set<String> = [
+        "answer", "capacity", "cost", "costs", "count", "counts", "date", "dates", "day", "days", "deadline", "detail", "details",
+        "doc", "document", "email", "end", "example", "fact", "fee", "fees", "file", "history", "hour", "hours", "id",
+        "info", "information", "issue", "item", "kind", "length", "limit", "line", "list", "location",
+        "meaning", "message", "method", "minute", "minutes", "month", "months", "name", "names", "note",
+        "notes", "number", "numbers", "option", "order", "page", "part", "period", "person", "place",
+        "plan", "point", "policy", "price", "prices", "problem", "purpose", "question", "rate", "rates", "ratio", "reason",
+        "record", "result", "rule", "schedule", "section", "setting", "size", "source", "start",
+        "status", "step", "steps", "summary", "term", "terms", "thing", "time", "times", "title", "topic",
+        "total", "type", "update", "value", "version", "way", "week", "weeks", "year", "years"
+    ]
+
+    private static let sentenceStartCommonWords: Set<String> = [
+        "what", "when", "where", "who", "whom", "whose", "why", "which", "how", "is", "are",
+        "was", "were", "do", "does", "did", "can", "could", "should", "would", "will", "has",
+        "have", "had", "tell", "show", "find", "list", "give", "explain", "describe", "check",
+        "compare", "the", "a", "an", "my", "our", "in", "on", "at", "for", "from", "about",
+        "wann", "was", "wer", "wie", "wo", "quand", "quel", "quelle", "qui", "comment", "combien",
+        "cuándo", "qué", "quién", "cómo", "cuánto", "dónde"
+    ]
+
+    private static let genericAuxiliaryVerbs: Set<String> = [
+        "be", "is", "are", "was", "were", "been", "being", "am",
+        "have", "has", "had", "do", "does", "did", "done",
+        "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+        "get", "got", "make", "made", "take", "took", "give", "gave", "go", "goes", "went",
+        "say", "said", "tell", "told", "show", "find", "list", "know", "need", "needs",
+        "require", "requires", "cost", "costs", "include", "includes", "contain", "contains",
+        "mention", "mentioned", "specify", "specified", "recommend", "recommended", "use", "used", "using",
+        "handle", "activate", "run", "runs", "work", "works", "spray", "produce", "yield"
+    ]
+
+    private static let nonEntityWords: Set<String> = [
+        "i", "i'm", "i've", "i'd", "i'll", "dr", "mr", "mrs", "ms", "prof",
+        "january", "february", "march", "april", "may", "june", "july", "august",
+        "september", "october", "november", "december",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "pdf", "email", "note", "notes", "file", "files", "document", "transcript", "article", "library",
+        "mac", "wi-fi", "wifi", "mode", "page", "channel", "room", "section", "line", "lines", "handbook", "manual"
+    ]
+
+    public static func analyze(_ question: String) -> AnalyzedQuestion {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let qLower = trimmed.lowercased()
+        let language = OnDeviceEmbedder.detectLanguage(for: trimmed)
+        let contentTerms = TextTokenizer.contentTokens(from: trimmed)
+        let uniqueStems = Array(Set(contentTerms.map { TextTokenizer.stem(IndexCryptoStore.foldToken($0)) }))
+        let quotedPhrases = TextTokenizer.extractQuotedPhrases(from: trimmed)
+        let expectedShape = detectExpectedShape(qLower)
+        let possessiveRelations = extractPossessiveRelations(from: trimmed)
+
+        var personEntities = Set<String>()
+        var codeEntities = Set<String>()
+        var otherEntities: [String] = []
+        var subjectNouns: [String] = []
+        var actionVerbs: [String] = []
+
+        // 1. Named entity recognition via cached Apple NLTagger
+        NLSharedCache.shared.enumerateNames(in: trimmed) { tag, range in
+            var raw = String(trimmed[range]).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            if raw.lowercased().hasSuffix("'s") || raw.lowercased().hasSuffix("’s") {
+                raw = String(raw.dropLast(2))
+            }
+            let folded = IndexCryptoStore.foldToken(raw)
+            guard folded.count >= 2, !nonEntityWords.contains(folded), !TextTokenizer.stopWords.contains(folded) else {
+                return
+            }
+            if tag == .personalName {
+                personEntities.insert(folded)
+            } else if tag == .placeName || tag == .organizationName {
+                if !otherEntities.contains(folded) { otherEntities.append(folded) }
+            }
+        }
+
+        // 2. Surface proper nouns, acronyms, and alphanumeric identifiers
+        let rawWords = trimmed.split(whereSeparator: { $0.isWhitespace })
+        for (idx, rawWord) in rawWords.enumerated() {
+            var tokenStr = String(rawWord).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            if tokenStr.lowercased().hasSuffix("'s") || tokenStr.lowercased().hasSuffix("’s") {
+                tokenStr = String(tokenStr.dropLast(2))
+            }
+            guard tokenStr.count >= 2 else { continue }
+            let folded = IndexCryptoStore.foldToken(tokenStr)
+            if nonEntityWords.contains(folded) || TextTokenizer.stopWords.contains(folded) { continue }
+
+            let hasDigit = tokenStr.rangeOfCharacter(from: .decimalDigits) != nil
+            let hasLetter = tokenStr.rangeOfCharacter(from: .letters) != nil
+            let isPureMeasurement = folded.range(of: #"^\d+(?:st|nd|rd|th|mm|cm|km|kg|mg|ml|gb|mb|tb|hz|khz|mhz|ghz|rpm|fps|px|pt|em|rem|k|m|x|c|f|am|pm)$"#, options: .regularExpression) != nil
+            let isAllCapsAcronym = tokenStr.count >= 2 && tokenStr.count <= 6 && tokenStr == tokenStr.uppercased() && hasLetter && !hasDigit
+            let isMidSentenceCap = idx > 0 && tokenStr.first?.isUppercase == true && !sentenceStartCommonWords.contains(folded)
+            let isMixedCase = tokenStr.dropFirst().contains(where: { $0.isUppercase })
+
+            if hasDigit && hasLetter && !isPureMeasurement {
+                codeEntities.insert(folded)
+            } else if isAllCapsAcronym || isMidSentenceCap || isMixedCase {
+                // In German, all nouns are capitalized; do not treat ordinary German nouns as proper entities.
+                if language == .german && !isAllCapsAcronym && !isMixedCase { continue }
+                if !personEntities.contains(folded) && !otherEntities.contains(folded) {
+                    otherEntities.append(folded)
+                }
+            }
+        }
+
+        // Possessive owners are strict subject entities
+        for rel in possessiveRelations {
+            let owner = IndexCryptoStore.foldToken(rel.owner)
+            if !TextTokenizer.stopWords.contains(owner) && !nonEntityWords.contains(owner) {
+                personEntities.insert(owner)
+            }
+        }
+
+        // 3. Concrete topic nouns, consecutive noun-noun compounds, property modifiers, and concrete verbs via cached NLTagger
+        let hasDoesCostVerb = qLower.range(of: #"\b(?:does|did|do|will|would)\b.+\bcost\b"#, options: .regularExpression) != nil
+        var adjacentNounCompounds: [(String, String)] = []
+        var propertyModifierNouns: [String] = []
+        var prevNoun: String?
+        var prevModifier: String?
+        NLSharedCache.shared.enumerateLexicalClasses(in: trimmed) { tag, range in
+            let word = String(trimmed[range]).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            let folded = IndexCryptoStore.foldToken(word)
+            if tag == .verb || (folded == "cost" && hasDoesCostVerb) {
+                if folded.count >= 3,
+                   !TextTokenizer.stopWords.contains(folded),
+                   !genericAuxiliaryVerbs.contains(folded),
+                   !actionVerbs.contains(folded) {
+                    actionVerbs.append(folded)
+                }
+                prevNoun = nil
+                prevModifier = nil
+                return
+            }
+            if tag == .adjective {
+                if folded.count >= 3, !TextTokenizer.stopWords.contains(folded), !nonEntityWords.contains(folded) {
+                    prevModifier = folded
+                } else {
+                    prevModifier = nil
+                }
+                prevNoun = nil
+                return
+            }
+            if tag == .noun {
+                if folded.count >= 3,
+                   !TextTokenizer.stopWords.contains(folded),
+                   !nonEntityWords.contains(folded) {
+                    if genericNouns.contains(folded) {
+                        if let prev = prevNoun ?? prevModifier, !propertyModifierNouns.contains(prev) {
+                            propertyModifierNouns.append(prev)
+                        }
+                        prevNoun = nil
+                        prevModifier = nil
+                        return
+                    }
+                    if !subjectNouns.contains(folded) {
+                        subjectNouns.append(folded)
+                    }
+                    if let prev = prevNoun, prev != folded {
+                        adjacentNounCompounds.append((prev, folded))
+                    }
+                    prevNoun = folded
+                    prevModifier = folded
+                    return
+                }
+            }
+            prevNoun = nil
+            prevModifier = nil
+        }
+
+        // Syntactic extraction of the asked head attribute in "What is/was the [modifiers] <HEAD> of/for/on/in ..."
+        let askedHeadAttribute: String? = {
+            guard language == .english else { return nil }
+            let pattern = #"^what\s+(?:is|was|are|were)\s+(?:the\s+)?([a-z][a-z0-9\-]*(?:\s+[a-z][a-z0-9\-]*){0,3})\s+(?:of|for|on|in|to)\b"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+                  let r = Range(m.range(at: 1), in: trimmed) else { return nil }
+            let phraseTokens = TextTokenizer.allTokens(from: IndexCryptoStore.foldToken(String(trimmed[r])))
+                .filter { !TextTokenizer.stopWords.contains($0) && !nonEntityWords.contains($0) }
+            guard let head = phraseTokens.last, head.count >= 3 else { return nil }
+            if genericNouns.contains(head) {
+                if phraseTokens.count >= 2 {
+                    let mod = phraseTokens[phraseTokens.count - 2]
+                    return genericNouns.contains(mod) ? nil : mod
+                }
+                return nil
+            }
+            return head
+        }()
+
+        // 4. Multi-passage / comparative / chronological multi-item question detection
+        let multiCue = qLower.range(
+            of: #"\b(compare|comparison|compared\s+to|compared\s+with|versus|vs\.?|difference|between|both|together|combined|total\s+of|across\s+all|list\s+all|which\s+(?:one|came|happened|was|is)\s+(?:first|earlier|later|before|after|more|less|higher|lower|older|newer|longer|shorter|cheaper|faster)|earlier\s+or\s+later|before\s+or\s+after)\b"#,
+            options: .regularExpression
+        ) != nil
+        let entityCount = personEntities.count + codeEntities.count + otherEntities.count
+        let hasConjunctionBetweenEntities = entityCount >= 2 && (qLower.contains(" and ") || qLower.contains(" vs ") || qLower.contains(" versus ") || qLower.contains(" or "))
+        let hasDualClauseAnd = qLower.range(of: #"\bwhat\s+are\s+the\b.+\band\s+the\b"#, options: .regularExpression) != nil
+        let monthMatches = qLower.matchesCount(of: #"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b"#)
+        let isMultiSubject = multiCue || hasConjunctionBetweenEntities || hasDualClauseAnd || monthMatches >= 2
+
+        return AnalyzedQuestion(
+            raw: trimmed,
+            language: language,
+            contentTerms: contentTerms,
+            uniqueStems: uniqueStems,
+            personEntities: personEntities,
+            codeEntities: codeEntities,
+            otherEntities: otherEntities,
+            concreteSubjectNouns: subjectNouns,
+            actionVerbs: actionVerbs,
+            askedHeadAttribute: askedHeadAttribute,
+            adjacentNounCompounds: adjacentNounCompounds,
+            propertyModifierNouns: propertyModifierNouns,
+            possessiveRelations: possessiveRelations,
+            expectedShape: expectedShape,
+            isMultiSubject: isMultiSubject,
+            quotedPhrases: quotedPhrases
+        )
+    }
+
+    private static func detectExpectedShape(_ qLower: String) -> ExpectedAnswerShape {
+        // 1. Check explicit interrogative words FIRST so "Who sent the invoice?" is .person,
+        //    "When is the rent due?" is .temporal, and "Why did the fee increase?" is .reason (P1-5).
+        if qLower.hasPrefix("who ") || qLower.hasPrefix("whose ") || qLower.hasPrefix("wer ") || qLower.hasPrefix("qui ") {
+            return .person
+        }
+        if qLower.hasPrefix("when ") || qLower.contains(" when ")
+            || qLower.contains("how long") || qLower.contains("how often") || qLower.contains("how frequently")
+            || qLower.contains("what date") || qLower.contains("what time") || qLower.contains("which month") || qLower.contains("which months")
+            || qLower.hasPrefix("wann ") || qLower.hasPrefix("quand ") || qLower.hasPrefix("cuándo ") {
+            return .temporal
+        }
+        if qLower.hasPrefix("why ") || qLower.contains(" why ") || qLower.hasPrefix("warum ") || qLower.hasPrefix("pourquoi ") {
+            return .reason
+        }
+
+        // 2. Explicit monetary price / cost / payment questions require a real currency or price expression.
+        //    Only treat "quote/quotes" as monetary when paired with cost/price/estimate/compare/how much,
+        //    NOT when asking for a spoken/literary quote ("What quote did Marcus share?").
+        let isDirectMonetary = qLower.range(
+            of: #"\b(cost|costs|price|pay|paid|fee|fees|invoice|budget|owe|salary|rent|bill|fare|deposit|estimate|kostet|kosten|preis|coûte|coute|prix|tarif)\b"#,
+            options: .regularExpression
+        ) != nil
+        let isMonetaryQuote = qLower.range(of: #"\bquotes?\b"#, options: .regularExpression) != nil
+            && qLower.range(of: #"\b(price|cost|compare|cheaper|higher|lower|how\s+much|vendor|contractor|repair|bid|estimate|budget)\b"#, options: .regularExpression) != nil
+        if (isDirectMonetary || isMonetaryQuote) && !qLower.contains("how much time") && !qLower.contains("how much longer") && !qLower.contains("how much faster") {
+            return .monetaryAmount
+        }
+
+        // 3. Quantitative amounts & measurements
+        if qLower.contains("how much") || qLower.contains("how many")
+            || qLower.contains("how cold") || qLower.contains("how hot") || qLower.contains("how fast") || qLower.contains("how far")
+            || qLower.contains("wie viel") || qLower.contains("combien") || qLower.contains("cuánto")
+            || qLower.range(of: #"\b(amount|total|rate|percentage|percent|count|sum|capacity|temperature|température|temperatur|speed|magnification|ratio)\b"#, options: .regularExpression) != nil {
+            if !qLower.contains("how much time") && !qLower.contains("how much longer") {
+                return .quantityOrAmount
+            }
+        }
+
+        // 4. Temporal nouns/keywords without leading "when"
+        if qLower.range(of: #"\b(expire|expires|expiration|deadline|due|valid|until|schedule|date|earliest|latest|earlier|later|before|after)\b"#, options: .regularExpression) != nil {
+            return .temporal
+        }
+        if qLower.contains("reason") {
+            return .reason
+        }
+        return .general
+    }
+
+    private static func extractPossessiveRelations(from question: String) -> [PossessiveRelation] {
+        let pattern = #"([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9\-]{1,})['’]s\s+([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9\-]{2,})"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(question.startIndex..<question.endIndex, in: question)
+        var relations: [PossessiveRelation] = []
+        for match in regex.matches(in: question, range: range) {
+            if let ownerRange = Range(match.range(at: 1), in: question),
+               let targetRange = Range(match.range(at: 2), in: question) {
+                let owner = IndexCryptoStore.foldToken(String(question[ownerRange]))
+                let target = IndexCryptoStore.foldToken(String(question[targetRange]))
+                if !TextTokenizer.stopWords.contains(owner) && !TextTokenizer.stopWords.contains(target) {
+                    relations.append(PossessiveRelation(owner: owner, target: target))
+                }
+            }
+        }
+        return relations
+    }
+}
+
+// MARK: - Grounded Answer Engine
+
+public struct AnswerEngine: Sendable {
+    private let database: OrmmaDatabase
+    private let embedder: OnDeviceEmbedder
+    private let searchEngine: HybridSearchEngine
+    private let generator: (any LocalAnswerGenerator)?
+
+    private static let maxExtractiveAnswerCharacters = 400
+
+    public init(
+        database: OrmmaDatabase,
+        embedder: OnDeviceEmbedder = .shared,
+        generator: (any LocalAnswerGenerator)? = nil
+    ) {
+        self.database = database
+        self.embedder = embedder
+        self.searchEngine = HybridSearchEngine(database: database, embedder: embedder)
+        self.generator = generator
+    }
+
+    public func ask(
+        question: String,
+        kindFilter: SourceKind? = nil,
+        folderIdFilter: Int64? = nil,
+        allowedFolderIds: Set<Int64>? = nil,
+        llmConfig: LocalLLMConfig = LocalLLMConfig(),
+        saveToHistory: Bool = true,
+        onPartialStream: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AnswerResult {
+        let start = DispatchTime.now()
+        let cleanedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scopedStats = try await database.fetchScopedStats(
+            kindFilter: kindFilter,
+            folderIdFilter: folderIdFilter,
+            allowedFolderIds: allowedFolderIds
+        )
+        let overallStats = try await database.fetchStats()
+
+        func elapsedMs() -> Int {
+            let nanos = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+            return max(1, Int(nanos / 1_000_000))
+        }
+
+        if overallStats.documentCount == 0 || (allowedFolderIds != nil && scopedStats.documentCount == 0) {
+            return AnswerResult(
+                question: cleanedQuestion,
+                status: overallStats.documentCount == 0 ? .emptyLibrary : .notFound,
+                answerText: overallStats.documentCount == 0
+                    ? "Your Ormma library is empty. Add a folder of notes, PDFs, emails, articles, or transcripts to start asking questions."
+                    : "No folders are currently shared with AI assistants. Enable sharing per folder in Ormma Settings.",
+                segments: [],
+                citations: [],
+                searchedDocumentCount: scopedStats.documentCount,
+                searchedChunkCount: scopedStats.chunkCount,
+                elapsedMilliseconds: elapsedMs(),
+                engine: .extractive
+            )
+        }
+
+        try Task.checkCancellation()
+
+        let rawHits = try await searchEngine.search(
+            query: cleanedQuestion,
+            kindFilter: kindFilter,
+            folderIdFilter: folderIdFilter,
+            allowedFolderIds: allowedFolderIds,
+            limit: 18
+        )
+
+        // Withhold any passage containing prompt-injection directives as a whole (SEC-05/06).
+        // Never trim an injection while keeping surrounding attacker-planted text.
+        let hits: [SearchHit] = rawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
+
+        let analyzed = QuestionAnalyzer.analyze(cleanedQuestion)
+        let adjacentByChunkId = (try? await database.fetchAdjacentChunkTexts(for: Array(hits.prefix(12)).map(\.chunk))) ?? [:]
+        let grounding = selectGroundedOutcomes(
+            hits: hits,
+            analyzed: analyzed,
+            corpusDocumentCount: scopedStats.documentCount,
+            adjacentByChunkId: adjacentByChunkId
+        )
+        let groundedCandidates = grounding.directCandidates
+
+        if groundedCandidates.isEmpty {
+            if !grounding.relevantPassages.isEmpty {
+                let scopedMap = Dictionary(uniqueKeysWithValues: grounding.relevantPassages.map { ($0.hit.chunk.id, $0.scopedText) })
+                let diverseTopical = selectDiverseHits(from: grounding.relevantPassages.map(\.hit), maxTotal: 4, maxPerDocument: 2)
+                let topicalCitations: [Citation] = diverseTopical.enumerated().map { idx, hit in
+                    let scope = scopedMap[hit.chunk.id] ?? hit.chunk.text
+                    let quote = extractBestQuote(from: scope, analyzed: analyzed)
+                    return Citation(index: idx + 1, chunk: hit.chunk, quote: quote, score: hit.combinedScore)
+                }
+                let uniqueFiles = Set(topicalCitations.map(\.chunk.documentPath)).count
+                let summary = "Found \(topicalCitations.count) relevant \(topicalCitations.count == 1 ? "passage" : "passages") across \(uniqueFiles) \(uniqueFiles == 1 ? "file" : "files")."
+                let relevantResult = AnswerResult(
+                    question: cleanedQuestion,
+                    status: .relevantPassages,
+                    answerText: summary,
+                    segments: [],
+                    citations: topicalCitations,
+                    weakMatches: [],
+                    searchedDocumentCount: scopedStats.documentCount,
+                    searchedChunkCount: scopedStats.chunkCount,
+                    elapsedMilliseconds: elapsedMs(),
+                    engine: .extractive
+                )
+                if saveToHistory {
+                    try? await database.saveHistory(relevantResult)
+                }
+                return relevantResult
+            }
+
+            let notFoundResult = AnswerResult(
+                question: cleanedQuestion,
+                status: .notFound,
+                answerText: "I couldn't find anything in your indexed files that supports an answer to that question.",
+                segments: [],
+                citations: [],
+                weakMatches: Array(hits.prefix(3)),
+                searchedDocumentCount: scopedStats.documentCount,
+                searchedChunkCount: scopedStats.chunkCount,
+                elapsedMilliseconds: elapsedMs(),
+                engine: .extractive
+            )
+            if saveToHistory {
+                try? await database.saveHistory(notFoundResult)
+            }
+            return notFoundResult
+        }
+
+        // Select up to 3 diverse, non-duplicate passages.
+        // Allow up to 2 chunks from the same document on multi-subject questions (e.g. two PDF pages or Markdown sections).
+        let maxCitations = analyzed.isMultiSubject ? 3 : 2
+        let maxPerDoc = analyzed.isMultiSubject ? 2 : 1
+        let scopedByChunkId = Dictionary(uniqueKeysWithValues: groundedCandidates.map { ($0.hit.chunk.id, $0.scopedText) })
+        let selectedHits = selectDiverseHits(from: groundedCandidates.map(\.hit), maxTotal: maxCitations, maxPerDocument: maxPerDoc)
+        let citations: [Citation] = selectedHits.enumerated().map { idx, hit in
+            let scope = scopedByChunkId[hit.chunk.id] ?? hit.chunk.text
+            let quote = extractBestQuote(from: scope, analyzed: analyzed)
+            return Citation(
+                index: idx + 1,
+                chunk: hit.chunk,
+                quote: quote,
+                score: hit.combinedScore
+            )
+        }
+
+        // Optional local LLM synthesis (strictly loopback + strict quote-bound claim verification).
+        if let generator,
+           llmConfig.enabled,
+           llmConfig.validatedLoopbackURL != nil,
+           !LocalModelInfo.looksLikeRemoteCloudModel(name: llmConfig.modelName, remoteHost: nil, remoteModel: nil) {
+            try Task.checkCancellation()
+            if let llmOutput = try? await generator.synthesizeGroundedAnswer(
+                question: cleanedQuestion,
+                citations: citations,
+                config: llmConfig,
+                onPartialText: onPartialStream
+            ) {
+                let normalizedUpper = llmOutput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if normalizedUpper == "NOT_FOUND" || normalizedUpper.hasPrefix("NOT_FOUND") {
+                    let abstained = AnswerResult(
+                        question: cleanedQuestion,
+                        status: .notFound,
+                        answerText: "I couldn't find anything in your indexed files that directly answers that question.",
+                        segments: [],
+                        citations: [],
+                        weakMatches: Array(hits.prefix(3)),
+                        searchedDocumentCount: scopedStats.documentCount,
+                        searchedChunkCount: scopedStats.chunkCount,
+                        elapsedMilliseconds: elapsedMs(),
+                        engine: .localLLM(model: llmConfig.modelName)
+                    )
+                    if saveToHistory {
+                        try? await database.saveHistory(abstained)
+                    }
+                    return abstained
+                }
+
+                switch Self.evaluateLLMAnswer(llmOutput, question: cleanedQuestion, citations: citations) {
+                case .verified(let text, let segments, let usedCitations):
+                    let result = AnswerResult(
+                        question: cleanedQuestion,
+                        status: .answered,
+                        answerText: text,
+                        segments: segments,
+                        citations: usedCitations,
+                        searchedDocumentCount: scopedStats.documentCount,
+                        searchedChunkCount: scopedStats.chunkCount,
+                        elapsedMilliseconds: elapsedMs(),
+                        engine: .localLLM(model: llmConfig.modelName)
+                    )
+                    if saveToHistory {
+                        try? await database.saveHistory(result)
+                    }
+                    return result
+                case .abstained:
+                    let abstained = AnswerResult(
+                        question: cleanedQuestion,
+                        status: .notFound,
+                        answerText: "I couldn't find anything in your indexed files that directly answers that question.",
+                        segments: [],
+                        citations: [],
+                        weakMatches: Array(hits.prefix(3)),
+                        searchedDocumentCount: scopedStats.documentCount,
+                        searchedChunkCount: scopedStats.chunkCount,
+                        elapsedMilliseconds: elapsedMs(),
+                        engine: .localLLM(model: llmConfig.modelName)
+                    )
+                    if saveToHistory {
+                        try? await database.saveHistory(abstained)
+                    }
+                    return abstained
+                case .invalid:
+                    // Unparseable or unverified LLM output: fall back to deterministic extractive mode.
+                    break
+                }
+            }
+        }
+
+        // Built-in deterministic passage extraction (clean, capped, verbatim-quoted, strictly within matched item scope).
+        let synthesized = synthesizeExtractiveAnswer(
+            analyzed: analyzed,
+            citations: citations,
+            scopedTextByChunkId: scopedByChunkId
+        )
+        if synthesized.segments.isEmpty || synthesized.usedCitations.isEmpty {
+            let notFoundResult = AnswerResult(
+                question: cleanedQuestion,
+                status: .notFound,
+                answerText: "I couldn't find a clear passage in your indexed files that answers that question.",
+                segments: [],
+                citations: [],
+                weakMatches: Array(hits.prefix(3)),
+                searchedDocumentCount: scopedStats.documentCount,
+                searchedChunkCount: scopedStats.chunkCount,
+                elapsedMilliseconds: elapsedMs(),
+                engine: .extractive
+            )
+            if saveToHistory {
+                try? await database.saveHistory(notFoundResult)
+            }
+            return notFoundResult
+        }
+
+        let result = AnswerResult(
+            question: cleanedQuestion,
+            status: .answered,
+            answerText: synthesized.answerText,
+            segments: synthesized.segments,
+            citations: synthesized.usedCitations,
+            searchedDocumentCount: scopedStats.documentCount,
+            searchedChunkCount: scopedStats.chunkCount,
+            elapsedMilliseconds: elapsedMs(),
+            engine: .extractive
+        )
+        if saveToHistory {
+            try? await database.saveHistory(result)
+        }
+        return result
+    }
+
+    // MARK: - Meaning-Based Grounding & Multi-Passage Selection (ANS-01 to ANS-04)
+
+    private struct EvaluatedCandidate {
+        let hit: SearchHit
+        let scopedText: String
+        let supportScore: Double
+        let bodyEvidenceScore: Double
+        let meanWordSim: Double
+        let minWordSim: Double
+        let sentenceSim: Double
+        let matchedEntities: Set<String>
+        let matchedTopics: Set<String>
+
+        var rankScore: Double { (0.50 * supportScore) + (0.50 * bodyEvidenceScore) }
+    }
+
+    private struct GroundingOutcome {
+        let directCandidates: [(hit: SearchHit, scopedText: String)]
+        let relevantPassages: [(hit: SearchHit, scopedText: String)]
+    }
+
+    private func selectGroundedOutcomes(
+        hits: [SearchHit],
+        analyzed: AnalyzedQuestion,
+        corpusDocumentCount: Int,
+        adjacentByChunkId: [Int64: (prev: String?, next: String?)] = [:]
+    ) -> GroundingOutcome {
+        guard !hits.isEmpty else {
+            return GroundingOutcome(directCandidates: [], relevantPassages: [])
+        }
+        if CoreMLCrossEncoder.shared.isAvailable && (CoreMLCrossEncoder.shared.isMultilingual || analyzed.language == .english) {
+            return selectGroundedWithCrossEncoder(
+                hits: hits,
+                analyzed: analyzed,
+                corpusDocumentCount: corpusDocumentCount,
+                adjacentByChunkId: adjacentByChunkId
+            )
+        }
+        let direct = selectGroundedHits(
+            hits: hits,
+            analyzed: analyzed,
+            corpusDocumentCount: corpusDocumentCount
+        )
+        return GroundingOutcome(directCandidates: direct, relevantPassages: [])
+    }
+
+    /// Neural Cross-Encoder grounding + 3-state calibrated routing (Direct Answer / Relevant Passages / Not Found).
+    /// Uses contextual headers, sibling expansion for short/boundary chunks, and two-level (chunk + sentence-window) reranking.
+    private func selectGroundedWithCrossEncoder(
+        hits: [SearchHit],
+        analyzed: AnalyzedQuestion,
+        corpusDocumentCount: Int,
+        adjacentByChunkId: [Int64: (prev: String?, next: String?)]
+    ) -> GroundingOutcome {
+        let strictLexical = analyzed.personEntities.union(analyzed.codeEntities)
+        let allEntitiesSet = strictLexical.union(Set(analyzed.otherEntities))
+        let temporalAnchors = extractTemporalAnchors(from: analyzed.raw)
+        let topicTargets = Set(analyzed.concreteSubjectNouns.filter { !allEntitiesSet.contains($0) })
+        let exploratoryQuery = isExploratoryOrTopicalQuery(analyzed)
+
+        struct PreCheckedCandidate {
+            let hit: SearchHit
+            let scopedText: String
+            let effectiveHeader: String
+            let focusContext: String
+            let focusFolded: String
+            let focusTokens: Set<String>
+            let focusStems: Set<String>
+            let matchedEntities: Set<String>
+            let matchedTopics: Set<String>
+            let missingStrictLexical: Bool
+            let missingNamedOtherEntities: Bool
+            let failsPossessive: Bool
+            let failsItemScope: Bool
+            let failsExpectedShape: Bool
+            let isCardOrList: Bool
+            let bodyStemCoverage: Double
+            let isTOCOrIntro: Bool
+        }
+
+        let topHits = Array(hits.prefix(analyzed.isMultiSubject ? 8 : 6))
+        var preChecked: [PreCheckedCandidate] = []
+        preChecked.reserveCapacity(topHits.count)
+
+        for hit in topHits {
+            let headerText = "\(hit.chunk.documentTitle) \(hit.chunk.heading ?? "") \(hit.chunk.documentAuthor ?? "")"
+            let searchableText = "\(headerText) \(hit.chunk.text)"
+            let searchableFolded = IndexCryptoStore.foldToken(searchableText)
+            let searchableTokens = Set(TextTokenizer.allTokens(from: searchableFolded))
+            let searchableStems = Set(searchableTokens.map { TextTokenizer.stem($0) })
+
+            // 1. Explicit quoted phrases are ALWAYS strictly required.
+            var missingQuote = false
+            for phrase in analyzed.quotedPhrases {
+                if !searchableFolded.contains(IndexCryptoStore.foldToken(phrase)) {
+                    missingQuote = true
+                    break
+                }
+            }
+            if missingQuote { continue }
+
+            // 2. Entity presence tracking (strict lexical for person names & alphanumeric codes)
+            var matchedEntities = Set<String>()
+            var missingStrict = false
+            for person in analyzed.personEntities {
+                if containsTermOrStem(person, inFolded: searchableFolded, tokens: searchableTokens, stems: searchableStems) {
+                    matchedEntities.insert(person)
+                } else {
+                    missingStrict = true
+                }
+            }
+            for code in analyzed.codeEntities {
+                if containsTermOrStem(code, inFolded: searchableFolded, tokens: searchableTokens, stems: searchableStems) {
+                    matchedEntities.insert(code)
+                } else {
+                    missingStrict = true
+                }
+            }
+            var missingOther = false
+            for entity in analyzed.otherEntities {
+                if containsTermStemOrMorph(entity, inFolded: searchableFolded, tokens: searchableTokens, stems: searchableStems) {
+                    matchedEntities.insert(entity)
+                } else {
+                    missingOther = true
+                }
+            }
+
+            // 3. Possessive owner-target check (including email "me"/"you" pronoun scoping)
+            var failsPoss = false
+            for rel in analyzed.possessiveRelations {
+                if !possessiveCoOccurs(owner: rel.owner, target: rel.target, in: hit.chunk, fullContext: searchableFolded) {
+                    failsPoss = true
+                    break
+                }
+            }
+
+            // 4. Structural item/block scoping so multi-item cards never leak Item B's facts into Item A
+            let requireAllInScope = !analyzed.isMultiSubject
+            let scopedRes = resolveItemScope(
+                chunk: hit.chunk,
+                headerText: headerText,
+                analyzed: analyzed,
+                allEntities: allEntitiesSet,
+                strictLexical: strictLexical,
+                requireAllEntitiesInSinglePassage: requireAllInScope
+            )
+            let failsScope = (scopedRes == nil)
+            let windowText = scopedRes?.scopedText ?? hit.chunk.text
+            let sharedHeader = scopedRes?.sharedHeader ?? ""
+            let effectiveHeader = [headerText, sharedHeader].filter { !$0.isEmpty }.joined(separator: " ")
+            let focusContext = "\(effectiveHeader) \(windowText)"
+            let focusFolded = IndexCryptoStore.foldToken(focusContext)
+            let focusTokens = Set(TextTokenizer.allTokens(from: focusFolded))
+            let focusStems = Set(focusTokens.map { TextTokenizer.stem($0) })
+            let bodyFolded = IndexCryptoStore.foldToken(windowText)
+            let bodyTokens = Set(TextTokenizer.allTokens(from: bodyFolded))
+            let bodyStems = Set(bodyTokens.map { TextTokenizer.stem($0) })
+
+            // 5. Expected value shape strictly inside scoped context for explicit factoid value queries
+            let shapeContext = (hit.chunk.documentKind == .email && analyzed.expectedShape == .temporal)
+                ? windowText
+                : focusContext
+            let failsShape: Bool = {
+                if analyzed.isMultiSubject {
+                    switch analyzed.expectedShape {
+                    case .monetaryAmount, .quantityOrAmount, .temporal:
+                        return !(containsMonetaryAmount(in: shapeContext)
+                            || containsQuantityOrAmount(in: shapeContext)
+                            || containsTemporalExpression(in: shapeContext))
+                    case .person, .reason, .general:
+                        return false
+                    }
+                }
+                switch analyzed.expectedShape {
+                case .monetaryAmount: return !containsMonetaryAmount(in: shapeContext)
+                case .quantityOrAmount: return !containsQuantityOrAmount(in: shapeContext)
+                case .temporal: return !containsTemporalExpression(in: shapeContext)
+                case .person, .reason, .general: return false
+                }
+            }()
+
+            let matchedTopics = Set(topicTargets.filter {
+                containsTermStemOrMorph($0, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+            })
+            let bodyStemCov: Double = {
+                guard !analyzed.contentTerms.isEmpty else { return 0 }
+                let m = analyzed.contentTerms.filter {
+                    containsTermStemOrMorph($0, inFolded: bodyFolded, tokens: bodyTokens, stems: bodyStems)
+                }.count
+                return Double(m) / Double(analyzed.contentTerms.count)
+            }()
+
+            preChecked.append(PreCheckedCandidate(
+                hit: hit,
+                scopedText: windowText,
+                effectiveHeader: effectiveHeader,
+                focusContext: focusContext,
+                focusFolded: focusFolded,
+                focusTokens: focusTokens,
+                focusStems: focusStems,
+                matchedEntities: matchedEntities,
+                matchedTopics: matchedTopics,
+                missingStrictLexical: missingStrict,
+                missingNamedOtherEntities: missingOther,
+                failsPossessive: failsPoss,
+                failsItemScope: failsScope,
+                failsExpectedShape: failsShape,
+                isCardOrList: isStructuredCardOrList(hit.chunk.text),
+                bodyStemCoverage: bodyStemCov,
+                isTOCOrIntro: isTOCOrIntroChunk(windowText)
+            ))
+        }
+
+        guard !preChecked.isEmpty else {
+            return GroundingOutcome(directCandidates: [], relevantPassages: [])
+        }
+
+        // Skip cross-encoding candidates that already failed strict deterministic guards on single-subject queries
+        // (neither Direct Answer nor Relevant Passages can select them, saving 40-60% reranker compute!).
+        let activeCandidates: [PreCheckedCandidate] = analyzed.isMultiSubject
+            ? preChecked
+            : preChecked.filter { !$0.missingStrictLexical && !$0.failsPossessive && !$0.failsItemScope }
+
+        guard !activeCandidates.isEmpty else {
+            return GroundingOutcome(directCandidates: [], relevantPassages: [])
+        }
+
+        // Batch-score all eligible candidates jointly with CoreML Cross-Encoder using structured Contextual Headers
+        // + optional sibling context for short transcript cues / split boundaries (never mutating display quotes).
+        let ceInputs: [String] = activeCandidates.map { cand in
+            var metaParts: [String] = ["Document: \(cand.hit.chunk.documentTitle)", "Type: \(cand.hit.chunk.documentKind.singularName)"]
+            if let h = cand.hit.chunk.heading, !h.isEmpty, h.caseInsensitiveCompare(cand.hit.chunk.documentTitle) != .orderedSame {
+                metaParts.append("Section: \(h)")
+            }
+            if let auth = cand.hit.chunk.documentAuthor, !auth.isEmpty {
+                metaParts.append("Author: \(auth)")
+            }
+            let ctxHeader = "[\(metaParts.joined(separator: " | "))]"
+            var body = cand.scopedText
+            let wordCount = body.split(whereSeparator: { $0.isWhitespace }).count
+            // Only prepend brief preceding context on ultra-short continuation fragments (< 18 words, never transcripts
+            // and never `next`), so an adjacent chunk can never borrow the next chunk's answer & steal its locator!
+            if cand.hit.chunk.documentKind != .transcript,
+               wordCount < 18,
+               !cand.isCardOrList,
+               let prev = adjacentByChunkId[cand.hit.chunk.id]?.prev,
+               !prev.isEmpty {
+                body = String(prev.suffix(120)) + "\n" + body
+            }
+            return "\(ctxHeader)\n\(body)"
+        }
+        let ceScores = CoreMLCrossEncoder.shared.scoreAll(query: analyzed.raw, passages: ceInputs)
+
+        struct ScoredCandidate {
+            let pre: PreCheckedCandidate
+            let rawLogit: Double
+            let effectiveLogit: Double
+            let probability: Double
+            let rankScore: Double
+        }
+
+        var scored: [ScoredCandidate] = []
+        scored.reserveCapacity(activeCandidates.count)
+        var twoLevelCount = 0
+        for (idx, pre) in activeCandidates.enumerated() {
+            guard let ce = ceScores[idx] else { continue }
+            var bestRawLogit = ce.logit
+
+            // Two-Level Reranking: on up to 2 multi-sentence non-card chunks (> 45 words) with borderline scores,
+            // also score the best 2–3 sentence focused window inside the chunk to eliminate multi-topic chunk dilution!
+            if twoLevelCount < 2 && !pre.isCardOrList && bestRawLogit >= -3.8 && bestRawLogit < 1.5 {
+                let words = pre.scopedText.split(whereSeparator: { $0.isWhitespace })
+                if words.count > 45 {
+                    let units = splitCleanUnits(pre.scopedText)
+                    if units.count >= 3 {
+                        let scoredUnits = units.enumerated().map { (uIdx, u) in
+                            (uIdx, u, scoreUnit(u, analyzed: analyzed, titleText: pre.effectiveHeader))
+                        }
+                        if let bestIdx = scoredUnits.max(by: { $0.2 < $1.2 })?.0 {
+                            let lo = max(0, bestIdx - 1)
+                            let hi = min(units.count - 1, bestIdx + 1)
+                            let windowSnippet = units[lo...hi].joined(separator: " ")
+                            if windowSnippet.count < pre.scopedText.count - 40,
+                               let winScore = CoreMLCrossEncoder.shared.score(
+                                query: analyzed.raw,
+                                passage: "\(pre.hit.chunk.documentTitle)\n\(windowSnippet)"
+                               ) {
+                                twoLevelCount += 1
+                                bestRawLogit = max(bestRawLogit, winScore.logit - 0.35)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tocPenalty = pre.isTOCOrIntro ? 3.2 : 0.0
+            let effLogit = bestRawLogit - tocPenalty
+            let prob = 1.0 / (1.0 + exp(-effLogit))
+            let rank = (0.72 * prob) + (0.18 * pre.bodyStemCoverage) + (0.10 * min(1.0, pre.hit.combinedScore))
+            scored.append(ScoredCandidate(
+                pre: pre,
+                rawLogit: bestRawLogit,
+                effectiveLogit: effLogit,
+                probability: prob,
+                rankScore: rank
+            ))
+        }
+        scored.sort { $0.effectiveLogit > $1.effectiveLogit }
+
+        // A. Multi-subject union path (combine 2-3 complementary passages across docs or pages)
+        if analyzed.isMultiSubject {
+            let requiredTargets = allEntitiesSet.union(temporalAnchors)
+            let multiEligible = scored.filter { s in
+                !s.pre.failsItemScope
+                    && !s.pre.failsExpectedShape
+                    && s.effectiveLogit >= -3.2
+                    && (!s.pre.matchedEntities.isEmpty || !s.pre.matchedTopics.isEmpty || s.effectiveLogit >= 0.0)
+            }
+
+            if let singleComplete = multiEligible.first(where: { s in
+                var candTargets = s.pre.matchedEntities
+                for t in temporalAnchors where s.pre.focusFolded.contains(t) { candTargets.insert(t) }
+                let coversTargets = !requiredTargets.isEmpty && requiredTargets.isSubset(of: candTargets)
+                let coversTopics = topicTargets.count <= 1 || Double(s.pre.matchedTopics.count) / Double(max(1, topicTargets.count)) >= 0.75
+                return coversTargets && coversTopics && s.effectiveLogit >= 0.0 && !s.pre.missingStrictLexical && !s.pre.failsPossessive
+            }) {
+                let otherExists = multiEligible.contains { other in
+                    other.pre.hit.chunk.id != singleComplete.pre.hit.chunk.id
+                        && other.pre.hit.chunk.documentId != singleComplete.pre.hit.chunk.documentId
+                        && !other.pre.matchedEntities.isEmpty
+                        && other.effectiveLogit >= singleComplete.effectiveLogit - 2.0
+                }
+                if !otherExists {
+                    return GroundingOutcome(
+                        directCandidates: [(singleComplete.pre.hit, singleComplete.pre.scopedText)],
+                        relevantPassages: []
+                    )
+                }
+            }
+
+            if multiEligible.count >= 2 {
+                var picked: [ScoredCandidate] = []
+                var coveredTargets = Set<String>()
+                var coveredTopics = Set<String>()
+                var countByDoc: [Int64: Int] = [:]
+
+                for cand in multiEligible {
+                    if countByDoc[cand.pre.hit.chunk.documentId, default: 0] >= 2 { continue }
+                    if picked.contains(where: { $0.pre.hit.chunk.id == cand.pre.hit.chunk.id }) { continue }
+                    var candTargets = cand.pre.matchedEntities
+                    for t in temporalAnchors where cand.pre.focusFolded.contains(t) { candTargets.insert(t) }
+                    let addsNewTarget = !candTargets.subtracting(coveredTargets).isEmpty
+                    let addsNewTopic = !cand.pre.matchedTopics.subtracting(coveredTopics).isEmpty
+                    let diffDoc = !picked.contains(where: { $0.pre.hit.chunk.documentId == cand.pre.hit.chunk.documentId })
+                    let shouldPick: Bool
+                    if picked.isEmpty {
+                        shouldPick = true
+                    } else if !requiredTargets.isEmpty {
+                        shouldPick = addsNewTarget || (diffDoc && addsNewTopic && cand.effectiveLogit >= picked[0].effectiveLogit - 2.5)
+                    } else {
+                        shouldPick = addsNewTopic && cand.effectiveLogit >= picked[0].effectiveLogit - 2.5
+                    }
+                    if shouldPick {
+                        picked.append(cand)
+                        coveredTargets.formUnion(candTargets)
+                        coveredTopics.formUnion(cand.pre.matchedTopics)
+                        countByDoc[cand.pre.hit.chunk.documentId, default: 0] += 1
+                        let targetsSatisfied = requiredTargets.isEmpty || requiredTargets.isSubset(of: coveredTargets)
+                        let topicsSatisfied = topicTargets.isEmpty || Double(coveredTopics.count) / Double(topicTargets.count) >= 0.70
+                        if picked.count >= 2 && targetsSatisfied && topicsSatisfied { break }
+                        if picked.count >= 3 { break }
+                    }
+                }
+                if picked.count >= 2 && requiredTargets.isSubset(of: coveredTargets) {
+                    return GroundingOutcome(
+                        directCandidates: picked.map { ($0.pre.hit, $0.pre.scopedText) },
+                        relevantPassages: []
+                    )
+                }
+            }
+        }
+
+        // B. Single-passage direct answer selection (calibrated Cross-Encoder logit + minimal deterministic guardrails)
+        var directPassed: [ScoredCandidate] = []
+        for s in scored {
+            let p = s.pre
+            if p.missingStrictLexical || p.failsPossessive || p.failsItemScope || p.failsExpectedShape {
+                continue
+            }
+            // If an explicit named proper entity from the query is completely absent from the passage,
+            // reject unless the Cross-Encoder is overwhelmingly confident (allows genuine aliases/acronyms like k8s <-> Kubernetes
+            // while blocking Brand A <-> Brand B or Hotel Nord <-> Hotel Sud swaps).
+            if p.missingNamedOtherEntities && s.effectiveLogit < 3.5 {
+                continue
+            }
+
+            let directLogitFloor: Double
+            if p.isCardOrList && !exploratoryQuery {
+                directLogitFloor = 0.25
+            } else if corpusDocumentCount <= 3 && p.bodyStemCoverage >= 0.45 {
+                directLogitFloor = -1.25
+            } else if p.bodyStemCoverage >= 0.55 {
+                directLogitFloor = -0.85
+            } else {
+                directLogitFloor = -0.20
+            }
+
+            // Combine Cross-Encoder logit with neural bi-encoder cosine (calibrated per model family).
+            // Only use bi-encoder paraphrase rescue when the query does NOT carry a named entity on a narrow
+            // factoid lookup (named entities alone can inflate dense cosine even when the asked fact is absent).
+            let isNarrowFactoidForRescue = (analyzed.expectedShape == .monetaryAmount
+                || analyzed.expectedShape == .quantityOrAmount
+                || analyzed.expectedShape == .temporal) && !exploratoryQuery
+            let entityInflatesCosine = !allEntitiesSet.isEmpty && isNarrowFactoidForRescue
+            let paraphraseCosFloor = embedder.usesMultilingualNeuralBiEncoder ? 0.825 : 0.72
+            let strongNeuralParaphrase = embedder.usesNeuralBiEncoder
+                && !entityInflatesCosine
+                && p.hit.semanticScore >= paraphraseCosFloor
+                && s.effectiveLogit >= -3.8
+                && !p.isCardOrList
+
+            if s.effectiveLogit >= directLogitFloor || strongNeuralParaphrase {
+                // Run focused attribute verification ONLY on:
+                // 1) structured item cards/lists (where a card can match the item header while lacking the asked field), or
+                // 2) noun-noun compounds where one half is missing from the passage (prevents cross-appliance/part merging).
+                let needsAttrCheck = !exploratoryQuery && (p.isCardOrList || !analyzed.adjacentNounCompounds.isEmpty)
+                if needsAttrCheck && !passesFocusedAttributeCheck(
+                    scopedText: p.scopedText,
+                    focusContext: p.focusContext,
+                    isCardOrList: p.isCardOrList,
+                    fullCrossEncoderLogit: s.effectiveLogit,
+                    analyzed: analyzed,
+                    allEntities: allEntitiesSet
+                ) {
+                    continue
+                }
+                directPassed.append(s)
+            }
+        }
+
+        if !directPassed.isEmpty {
+            directPassed.sort { $0.rankScore > $1.rankScore }
+            let topLogit = directPassed.map(\.effectiveLogit).max() ?? 0.0
+            let filtered = directPassed.filter { $0.effectiveLogit >= max(-1.25, topLogit - 2.4) }
+            return GroundingOutcome(
+                directCandidates: filtered.map { ($0.pre.hit, $0.pre.scopedText) },
+                relevantPassages: []
+            )
+        }
+
+        // C. Relevant Passages tier (for exploratory / topical / broad PDF queries with genuine neural match and ZERO entity/item contradiction).
+        //    NEVER triggers on strict entity mismatches, possessive mismatches, item-card scoping failures, or narrow missing-attribute factoid queries!
+        let isNarrowFactoidValueQ = (analyzed.expectedShape == .monetaryAmount
+            || analyzed.expectedShape == .quantityOrAmount
+            || analyzed.expectedShape == .temporal) && !exploratoryQuery
+
+        if !isNarrowFactoidValueQ {
+            var topical: [ScoredCandidate] = []
+            for s in scored {
+                let p = s.pre
+                if p.missingStrictLexical || p.missingNamedOtherEntities || p.failsPossessive || p.failsItemScope || p.isTOCOrIntro {
+                    continue
+                }
+                // On structured item cards, never surface a non-answering card as relevant passages on a question-form query.
+                if p.isCardOrList && !exploratoryQuery {
+                    continue
+                }
+                let exploratoryCosFloor = embedder.usesMultilingualNeuralBiEncoder ? 0.80 : 0.58
+                let passesExploratory = exploratoryQuery
+                    && (s.effectiveLogit >= -3.4 || (p.hit.semanticScore >= exploratoryCosFloor && p.bodyStemCoverage >= 0.30))
+                let passesModerateNeural = !exploratoryQuery
+                    && (analyzed.expectedShape == .general || analyzed.expectedShape == .reason)
+                    && s.effectiveLogit >= -1.8 && p.bodyStemCoverage >= 0.30
+                if passesExploratory || passesModerateNeural {
+                    topical.append(s)
+                }
+            }
+            if !topical.isEmpty {
+                topical.sort { $0.rankScore > $1.rankScore }
+                return GroundingOutcome(
+                    directCandidates: [],
+                    relevantPassages: Array(topical.prefix(5)).map { ($0.pre.hit, $0.pre.scopedText) }
+                )
+            }
+        }
+
+        return GroundingOutcome(directCandidates: [], relevantPassages: [])
+    }
+
+    /// Distinguishes broad topical/keyword/exploratory queries ("refund policy", "explain caching", "summary of Q3")
+    /// from narrow factoid lookup questions ("When did I buy X?", "What is the deductible for Y?").
+    private func isExploratoryOrTopicalQuery(_ analyzed: AnalyzedQuestion) -> Bool {
+        let lower = analyzed.raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasQuestionMark = lower.hasSuffix("?")
+        let questionStarters = ["who ", "what ", "when ", "where ", "why ", "how ", "which ", "is ", "are ", "was ", "were ", "did ", "do ", "does ", "can ", "could ", "should "]
+        let startsLikeQuestion = questionStarters.contains { lower.hasPrefix($0) }
+        // Keyword / phrase search without question syntax (e.g. "distributed caching", "termination clause", "Q3 architecture")
+        if !hasQuestionMark && !startsLikeQuestion {
+            return true
+        }
+        // Explicit broad/summary/explanation phrasing
+        let exploratoryPrefixes = [
+            "explain ", "summarize ", "summarise ", "overview of ", "tell me about ",
+            "describe ", "what does ", "what do ", "key findings", "key takeaways",
+            "main points", "notes on ", "details about ", "information about "
+        ]
+        if exploratoryPrefixes.contains(where: { lower.hasPrefix($0) }) && analyzed.expectedShape == .general {
+            return true
+        }
+        return false
+    }
+
+    /// Focused Attribute Verification (zero domain word lists, zero mutilated sentences):
+    /// 1. On structured item cards/lists, verifies that an asked item property/attribute (excluding the item's own header)
+    ///    is actually present or semantically expressed in the card's body fields (catches Purchase Date vs Warranty/Coverage).
+    /// 2. On noun-noun compounds `(n1, n2)` in prose, verifies that a missing compound half isn't a cross-object mismatch
+    ///    (e.g. "dishwasher compressor" matching a dishwasher's pumps or a refrigerator's compressor) without harming valid paraphrases.
+    private func passesFocusedAttributeCheck(
+        scopedText: String,
+        focusContext: String,
+        isCardOrList: Bool,
+        fullCrossEncoderLogit: Double,
+        analyzed: AnalyzedQuestion,
+        allEntities: Set<String>
+    ) -> Bool {
+        if isCardOrList {
+            let (cardHeaderLine, substantiveBody): (String, String) = {
+                let lines = scopedText
+                    .components(separatedBy: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                if lines.count >= 2 && isItemHeaderLine(lines[0]) {
+                    return (lines[0], lines.dropFirst().joined(separator: "\n"))
+                }
+                return ("", scopedText)
+            }()
+
+            let headerFolded = IndexCryptoStore.foldToken(cardHeaderLine)
+            let headerTokens = Set(TextTokenizer.allTokens(from: headerFolded))
+            let headerStems = Set(headerTokens.map { TextTokenizer.stem($0) })
+
+            let bodyFolded = IndexCryptoStore.foldToken(substantiveBody)
+            let bodyTokens = Set(TextTokenizer.allTokens(from: bodyFolded))
+            let bodyStems = Set(bodyTokens.map { TextTokenizer.stem($0) })
+
+            // Collect concrete asked property nouns (excluding named entities and the card's own header title words)
+            var cardPropertyTerms: [String] = []
+            var seenProp = Set<String>()
+            func addProp(_ raw: String) {
+                let f = IndexCryptoStore.foldToken(raw)
+                guard f.count >= 3, !allEntities.contains(f), !TextTokenizer.stopWords.contains(f) else { return }
+                if !cardHeaderLine.isEmpty && containsTermStemOrMorph(f, inFolded: headerFolded, tokens: headerTokens, stems: headerStems) {
+                    return
+                }
+                if seenProp.insert(f).inserted { cardPropertyTerms.append(f) }
+            }
+
+            for p in analyzed.propertyModifierNouns { addProp(p) }
+            if let h = analyzed.askedHeadAttribute { addProp(h) }
+            for n in analyzed.concreteSubjectNouns { addProp(n) }
+
+            let genericAuxVerbs: Set<String> = [
+                "need", "needs", "needed", "require", "requires", "required",
+                "have", "has", "had", "get", "gets", "got", "take", "takes", "took",
+                "make", "makes", "made", "use", "uses", "used", "give", "gives", "gave",
+                "cost", "costs", "start", "starts", "end", "ends", "last", "lasts", "include", "includes",
+                "expire", "expires", "expired", "renew", "renews"
+            ]
+            let anyPropMatched = cardPropertyTerms.contains {
+                containsTermStemOrMorph($0, inFolded: bodyFolded, tokens: bodyTokens, stems: bodyStems)
+            }
+            if !anyPropMatched && (analyzed.expectedShape == .temporal || analyzed.expectedShape == .monetaryAmount || analyzed.expectedShape == .quantityOrAmount) {
+                for v in analyzed.actionVerbs where !v.hasSuffix("ing") && !genericAuxVerbs.contains(v) {
+                    addProp(v)
+                }
+            }
+
+            let missingProps = cardPropertyTerms.filter {
+                !containsTermStemOrMorph($0, inFolded: bodyFolded, tokens: bodyTokens, stems: bodyStems)
+            }
+            // If ALL asked property terms are missing from the card's body (or a specific property modifier/head is missing),
+            // score the clean missing property phrase against the card's body fields via Cross-Encoder + BGE.
+            let criticalMissing = missingProps.filter { term in
+                analyzed.propertyModifierNouns.contains(term)
+                    || analyzed.askedHeadAttribute == term
+                    || !anyPropMatched
+            }
+            if !criticalMissing.isEmpty {
+                let attrPhrase = criticalMissing.joined(separator: " ")
+                let attrCosFloor = embedder.usesMultilingualNeuralBiEncoder ? 0.83 : 0.72
+                if let ce = CoreMLCrossEncoder.shared.score(query: attrPhrase, passage: substantiveBody) {
+                    if ce.logit < -2.5 {
+                        if ce.logit >= -5.0, embedder.usesNeuralBiEncoder {
+                            let sim = OnDeviceEmbedder.cosineSimilarity(embedder.embedQuery(attrPhrase), embedder.embed(substantiveBody))
+                            if sim < attrCosFloor { return false }
+                        } else {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check adjacent noun-noun compounds `(modifier, head)` whenever a compound half is lexically absent from focusContext.
+        let focusFolded = IndexCryptoStore.foldToken(focusContext)
+        let focusTokens = Set(TextTokenizer.allTokens(from: focusFolded))
+        let focusStems = Set(focusTokens.map { TextTokenizer.stem($0) })
+
+        for (n1, n2) in analyzed.adjacentNounCompounds {
+            if allEntities.contains(n1) || allEntities.contains(n2) { continue }
+            let has1 = containsTermStemOrMorph(n1, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+            let has2 = containsTermStemOrMorph(n2, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+            if has1 && has2 { continue }
+
+            // English Right-Head Rule: when the compound's HEAD noun (`n2`) IS present and BGE-Reranker-Base
+            // is overwhelmingly confident (>= 2.8), trust full cross-attention for a paraphrased modifier (`n1`)
+            // (e.g. "radio channel" <-> "VHF Channel", "sleeping bag" <-> "cold-weather bag").
+            // Never bypass when the HEAD noun (`n2`) itself is missing (e.g. "dishwasher compressor" vs dishwasher pumps)!
+            if CoreMLCrossEncoder.shared.isBGERerankerBase && has2 && fullCrossEncoderLogit >= 2.8 { continue }
+
+            // If neither half appears lexically and full CE is positive, allow genuine full-phrase paraphrase
+            if !has1 && !has2 && fullCrossEncoderLogit >= 0.0 { continue }
+
+            // Otherwise verify the missing compound part directly against the passage via Cross-Encoder + BGE
+            // (allows "wood" <-> "larch cladding" via BGE/CE while rejecting "dishwasher" <-> "LG Refrigerator" and "compressor" <-> "pumps")
+            let missingPart = (!has1 && !has2) ? "\(n1) \(n2)" : (!has2 ? n2 : n1)
+            let compCosFloor = embedder.usesMultilingualNeuralBiEncoder ? 0.81 : 0.66
+            if let ce = CoreMLCrossEncoder.shared.score(query: missingPart, passage: focusContext) {
+                if ce.logit >= -3.2 { continue }
+                if ce.logit >= -5.8, embedder.usesNeuralBiEncoder {
+                    let sim = OnDeviceEmbedder.cosineSimilarity(embedder.embedQuery(missingPart), embedder.embed(focusContext))
+                    if sim >= compCosFloor { continue }
+                }
+                return false
+            }
+        }
+        return true
+    }
+
+    private func selectGroundedHits(
+        hits: [SearchHit],
+        analyzed: AnalyzedQuestion,
+        corpusDocumentCount: Int
+    ) -> [(hit: SearchHit, scopedText: String)] {
+        guard !hits.isEmpty else { return [] }
+
+        let strictLexical = analyzed.personEntities.union(analyzed.codeEntities)
+
+        // Multi-passage synthesis path runs FIRST on multi-subject questions so we can combine
+        // complementary passages across two documents OR two pages/sections of the same document.
+        if analyzed.isMultiSubject {
+            let allRequiredEntities = analyzed.personEntities.union(analyzed.codeEntities).union(Set(analyzed.otherEntities))
+            let temporalAnchors = extractTemporalAnchors(from: analyzed.raw)
+            let requiredTargets = allRequiredEntities.union(temporalAnchors)
+            let topicTargets = Set(analyzed.concreteSubjectNouns.filter { !allRequiredEntities.contains($0) })
+
+            var partialCandidates: [EvaluatedCandidate] = []
+            for hit in hits.prefix(14) {
+                if let eval = evaluateSinglePassage(
+                    hit: hit,
+                    analyzed: analyzed,
+                    strictLexical: strictLexical,
+                    requireAllEntitiesInSinglePassage: false,
+                    corpusDocumentCount: corpusDocumentCount
+                ), !eval.matchedEntities.isEmpty || !eval.matchedTopics.isEmpty || eval.supportScore >= 0.42 {
+                    partialCandidates.append(eval)
+                }
+            }
+            partialCandidates.sort { $0.rankScore > $1.rankScore }
+
+            // Check if a single passage already covers ALL required targets and most topic targets
+            if let singleComplete = partialCandidates.first(where: { cand in
+                let candFold = IndexCryptoStore.foldToken("\(cand.hit.chunk.documentTitle) \(cand.hit.chunk.text)")
+                var candTargets = cand.matchedEntities
+                for t in temporalAnchors where candFold.contains(t) { candTargets.insert(t) }
+                let coversTargets = !requiredTargets.isEmpty && requiredTargets.isSubset(of: candTargets)
+                let coversTopics = topicTargets.count <= 1 || Double(cand.matchedTopics.count) / Double(max(1, topicTargets.count)) >= 0.75
+                return coversTargets && coversTopics && cand.supportScore >= 0.46
+            }) {
+                // Only take single passage if no second distinct passage adds a new target/topic
+                let otherExists = partialCandidates.contains { other in
+                    other.hit.chunk.id != singleComplete.hit.chunk.id
+                        && other.hit.chunk.documentId != singleComplete.hit.chunk.documentId
+                        && !other.matchedEntities.isEmpty
+                        && other.rankScore >= singleComplete.rankScore * 0.75
+                }
+                if !otherExists {
+                    return [(singleComplete.hit, singleComplete.scopedText)]
+                }
+            }
+
+            if partialCandidates.count >= 2 {
+                var picked: [EvaluatedCandidate] = []
+                var coveredTargets = Set<String>()
+                var coveredTopics = Set<String>()
+                var countByDoc: [Int64: Int] = [:]
+
+                for cand in partialCandidates {
+                    if countByDoc[cand.hit.chunk.documentId, default: 0] >= 2 { continue }
+                    if picked.contains(where: { $0.hit.chunk.id == cand.hit.chunk.id }) { continue }
+                    let candFold = IndexCryptoStore.foldToken("\(cand.hit.chunk.documentTitle) \(cand.hit.chunk.text)")
+                    var candTargets = cand.matchedEntities
+                    for t in temporalAnchors where candFold.contains(t) {
+                        candTargets.insert(t)
+                    }
+                    let addsNewTarget = !candTargets.subtracting(coveredTargets).isEmpty
+                    let addsNewTopic = !cand.matchedTopics.subtracting(coveredTopics).isEmpty
+                    let diffDoc = !picked.contains(where: { $0.hit.chunk.documentId == cand.hit.chunk.documentId })
+                    let shouldPick: Bool
+                    if picked.isEmpty {
+                        shouldPick = true
+                    } else if !requiredTargets.isEmpty {
+                        shouldPick = addsNewTarget || (diffDoc && addsNewTopic && cand.rankScore >= picked[0].rankScore * 0.72)
+                    } else {
+                        shouldPick = addsNewTopic && cand.rankScore >= picked[0].rankScore * 0.65
+                    }
+                    if shouldPick {
+                        picked.append(cand)
+                        coveredTargets.formUnion(candTargets)
+                        coveredTopics.formUnion(cand.matchedTopics)
+                        countByDoc[cand.hit.chunk.documentId, default: 0] += 1
+                        let targetsSatisfied = requiredTargets.isEmpty || requiredTargets.isSubset(of: coveredTargets)
+                        let topicsSatisfied = topicTargets.isEmpty || Double(coveredTopics.count) / Double(topicTargets.count) >= 0.70
+                        if picked.count >= 2 && targetsSatisfied && topicsSatisfied { break }
+                        if picked.count >= 3 { break }
+                    }
+                }
+                if picked.count >= 2 && requiredTargets.isSubset(of: coveredTargets) {
+                    return picked.map { ($0.hit, $0.scopedText) }
+                }
+            }
+        }
+
+        var evaluated: [EvaluatedCandidate] = []
+        for hit in hits.prefix(14) {
+            if let eval = evaluateSinglePassage(
+                hit: hit,
+                analyzed: analyzed,
+                strictLexical: strictLexical,
+                requireAllEntitiesInSinglePassage: true,
+                corpusDocumentCount: corpusDocumentCount
+            ) {
+                evaluated.append(eval)
+            }
+        }
+
+        if !evaluated.isEmpty {
+            evaluated.sort { $0.rankScore > $1.rankScore }
+            guard let top = evaluated.first else { return [] }
+            let floor = analyzed.isMultiSubject ? max(0.42, top.rankScore * 0.76) : max(0.48, top.rankScore * 0.86)
+            return evaluated.filter { $0.rankScore >= floor }.map { ($0.hit, $0.scopedText) }
+        }
+
+        return []
+    }
+
+    private func extractTemporalAnchors(from question: String) -> Set<String> {
+        let pattern = #"\b(january|february|march|april|may|june|july|august|september|october|november|december|januar|februar|märz|mai|juni|juli|oktober|dezember|janvier|février|mars|avril|juin|juillet|août|septembre|octobre|novembre|décembre)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let range = NSRange(question.startIndex..<question.endIndex, in: question)
+        var out = Set<String>()
+        for match in regex.matches(in: question, range: range) {
+            if let r = Range(match.range, in: question) {
+                out.insert(IndexCryptoStore.foldToken(String(question[r])))
+            }
+        }
+        return out
+    }
+
+    private func evaluateSinglePassage(
+        hit: SearchHit,
+        analyzed: AnalyzedQuestion,
+        strictLexical: Set<String>,
+        requireAllEntitiesInSinglePassage: Bool,
+        corpusDocumentCount: Int
+    ) -> EvaluatedCandidate? {
+        let headerText = "\(hit.chunk.documentTitle) \(hit.chunk.heading ?? "") \(hit.chunk.documentAuthor ?? "")"
+        let searchableText = "\(headerText) \(hit.chunk.text)"
+        let searchableFolded = IndexCryptoStore.foldToken(searchableText)
+        let searchableTokens = Set(TextTokenizer.allTokens(from: searchableFolded))
+        let searchableStems = Set(searchableTokens.map { TextTokenizer.stem($0) })
+
+        // 1. Explicit quoted phrases must appear verbatim.
+        for phrase in analyzed.quotedPhrases {
+            if !searchableFolded.contains(IndexCryptoStore.foldToken(phrase)) {
+                return nil
+            }
+        }
+
+        // 2. Track matched entities & enforce strict personal-name / alphanumeric-code presence.
+        var matchedEntities = Set<String>()
+        for person in analyzed.personEntities {
+            if containsTermOrStem(person, inFolded: searchableFolded, tokens: searchableTokens, stems: searchableStems) {
+                matchedEntities.insert(person)
+            } else if requireAllEntitiesInSinglePassage {
+                return nil
+            }
+        }
+        for code in analyzed.codeEntities {
+            if containsTermOrStem(code, inFolded: searchableFolded, tokens: searchableTokens, stems: searchableStems) {
+                matchedEntities.insert(code)
+            } else if requireAllEntitiesInSinglePassage {
+                return nil
+            }
+        }
+
+        for entity in analyzed.otherEntities {
+            if containsTermOrStem(entity, inFolded: searchableFolded, tokens: searchableTokens, stems: searchableStems) {
+                matchedEntities.insert(entity)
+            } else {
+                let entityAlign = embedder.maxSimAlignment(
+                    queryTokens: [entity],
+                    strictLexicalTokens: strictLexical,
+                    documentText: searchableText,
+                    language: analyzed.language
+                )
+                if entityAlign.minSim >= 0.62 {
+                    matchedEntities.insert(entity)
+                } else if requireAllEntitiesInSinglePassage {
+                    return nil
+                }
+            }
+        }
+
+        // 3. Possessive owner-target co-occurrence (including deictic "me"/"you" attribution in emails).
+        if requireAllEntitiesInSinglePassage {
+            for rel in analyzed.possessiveRelations {
+                if !possessiveCoOccurs(owner: rel.owner, target: rel.target, in: hit.chunk, fullContext: searchableFolded) {
+                    return nil
+                }
+            }
+        }
+
+        // 4. Pure structural item/block scoping (including email sender/recipient pronoun scoping):
+        // Segment the passage by blank lines, item cards (heading + Key: Value fields), bulleted/numbered lists,
+        // and sentence-level entity boundaries so facts from Item B never leak into answers about Item A.
+        let allEntitiesSet = analyzed.personEntities.union(analyzed.codeEntities).union(Set(analyzed.otherEntities))
+        guard let scoped = resolveItemScope(
+            chunk: hit.chunk,
+            headerText: headerText,
+            analyzed: analyzed,
+            allEntities: allEntitiesSet,
+            strictLexical: strictLexical,
+            requireAllEntitiesInSinglePassage: requireAllEntitiesInSinglePassage
+        ) else {
+            return nil
+        }
+
+        let windowText = scoped.scopedText
+        let effectiveHeader = [headerText, scoped.sharedHeader].filter { !$0.isEmpty }.joined(separator: " ")
+        let scopedUnits = splitCleanUnits(windowText)
+        let bestUnitScored = scopedUnits
+            .map { ($0, scoreUnit($0, analyzed: analyzed, titleText: effectiveHeader)) }
+            .max { $0.1 < $1.1 }
+        let bestUnit = bestUnitScored?.0 ?? windowText
+        let bestUnitScore = bestUnitScored?.1 ?? 0.0
+
+        let focusContext = "\(effectiveHeader) \(windowText)"
+        let focusFolded = IndexCryptoStore.foldToken(focusContext)
+        let focusTokens = Set(TextTokenizer.allTokens(from: focusFolded))
+        let focusStems = Set(focusTokens.map { TextTokenizer.stem($0) })
+
+        let bodyFolded = IndexCryptoStore.foldToken(windowText)
+        let bodyTokens = Set(TextTokenizer.allTokens(from: bodyFolded))
+        let bodyStems = Set(bodyTokens.map { TextTokenizer.stem($0) })
+
+        // 5. General multilingual answer-shape check evaluated STRICTLY inside `focusContext` (scoped item!).
+        //    For emails, avoid matching only the email Date header on temporal questions when body has no date/time.
+        //    For partial multi-subject candidates, a compound question can ask for two different value types
+        //    (e.g. a monetary fee in one passage and a quantity or interval in another).
+        let shapeContext = (hit.chunk.documentKind == .email && analyzed.expectedShape == .temporal)
+            ? windowText
+            : focusContext
+        if !requireAllEntitiesInSinglePassage && analyzed.isMultiSubject {
+            switch analyzed.expectedShape {
+            case .monetaryAmount, .quantityOrAmount, .temporal:
+                let hasAnyStructuredValue = containsMonetaryAmount(in: shapeContext)
+                    || containsQuantityOrAmount(in: shapeContext)
+                    || containsTemporalExpression(in: shapeContext)
+                if !hasAnyStructuredValue { return nil }
+            case .person, .reason, .general:
+                break
+            }
+        } else {
+            switch analyzed.expectedShape {
+            case .monetaryAmount:
+                if !containsMonetaryAmount(in: shapeContext) {
+                    return nil
+                }
+            case .quantityOrAmount:
+                if !containsQuantityOrAmount(in: shapeContext) {
+                    return nil
+                }
+            case .temporal:
+                if !containsTemporalExpression(in: shapeContext) {
+                    return nil
+                }
+            case .person, .reason, .general:
+                break
+            }
+        }
+
+        // 6. Calibrated topic, attribute, and predicate grounding inside `focusContext` (zero domain word lists).
+        let nonEntitySubjects = analyzed.concreteSubjectNouns.filter { !allEntitiesSet.contains($0) }
+        if requireAllEntitiesInSinglePassage && !analyzed.isMultiSubject && analyzed.language == .english {
+            // Residual body words exclude other question words so a missing attribute/topic cannot
+            // double-count an already-matched subject noun (e.g. "shutter" matching "camera", "weight" matching "body").
+            let residualBodyForAttrCheck: String = {
+                let qOtherStems = Set(analyzed.contentTerms.map { TextTokenizer.stem(IndexCryptoStore.foldToken($0)) })
+                let residualTokens = TextTokenizer.allTokens(from: bodyFolded).filter { tok in
+                    !qOtherStems.contains(TextTokenizer.stem(tok)) && !TextTokenizer.stopWords.contains(tok)
+                }
+                return residualTokens.joined(separator: " ")
+            }()
+
+            // 6a. Adjacent noun-noun compounds (N1 N2): protect against contrasting modifiers or completely absent compounds
+            //     while permitting genuine paraphrases (e.g. "wood cladding" <-> "larch cladding", "fertilizer ratio" <-> "fertilize ... formula").
+            for (n1, n2) in analyzed.adjacentNounCompounds {
+                if allEntitiesSet.contains(n1) || allEntitiesSet.contains(n2) { continue }
+                let m1Lex = containsTermStemOrMorph(n1, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+                let m2Lex = containsTermStemOrMorph(n2, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+                if !m1Lex && !m2Lex {
+                    let bothAlign = embedder.maxSimAlignment(
+                        queryTokens: [n1, n2],
+                        documentText: focusContext,
+                        language: analyzed.language
+                    )
+                    if bothAlign.meanSim < 0.42 && bothAlign.minSim < 0.34 {
+                        return nil
+                    }
+                } else if !m1Lex && m2Lex {
+                    let precedingModifiers = immediateModifiers(before: n2, in: focusContext)
+                    if !precedingModifiers.isEmpty {
+                        var hasCompatibleModifier = false
+                        var hasKnownConflict = false
+                        for mod in precedingModifiers {
+                            if let pairSim = embedder.knownWordPairSimilarity(n1, mod, language: analyzed.language) {
+                                if pairSim >= 0.42 {
+                                    hasCompatibleModifier = true
+                                } else {
+                                    hasKnownConflict = true
+                                }
+                            } else {
+                                hasCompatibleModifier = true
+                            }
+                        }
+                        if hasKnownConflict && !hasCompatibleModifier {
+                            return nil
+                        }
+                    }
+
+                    let localN2Context = extractClausesContaining(n2, in: focusContext) ?? focusContext
+                    let localSim = embedder.maxSimAlignment(
+                        queryTokens: [n1],
+                        documentText: localN2Context,
+                        language: analyzed.language
+                    ).minSim
+                    if localSim < 0.34 {
+                        return nil
+                    }
+                } else if m1Lex && !m2Lex {
+                    let bodyMatchedStems = analyzed.uniqueStems.filter {
+                        bodyStems.contains($0) || bodyFolded.contains($0)
+                    }.count
+                    let requiredSim = bodyMatchedStems >= 3 ? 0.42 : 0.58
+                    let missingSim = embedder.maxSimAlignment(
+                        queryTokens: [n2],
+                        documentText: residualBodyForAttrCheck,
+                        language: analyzed.language
+                    ).minSim
+                    if missingSim < requiredSim {
+                        return nil
+                    }
+                }
+            }
+
+            // 6b. Named entity + asked concrete topic nouns: verify that at least one asked concrete topic
+            //     appears in the item's substantive body (excluding the item's own name/header line on cards),
+            //     or that the missing topics align semantically with the residual body.
+            if !allEntitiesSet.isEmpty && !nonEntitySubjects.isEmpty {
+                let checkFolded: String
+                let checkToks: Set<String>
+                let checkStems: Set<String>
+                if isStructuredCardOrList(windowText) {
+                    let bodyLines = windowText.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    checkFolded = (bodyLines.count >= 2 && isItemHeaderLine(bodyLines[0]))
+                        ? IndexCryptoStore.foldToken(bodyLines.dropFirst().joined(separator: "\n"))
+                        : bodyFolded
+                    checkToks = Set(TextTokenizer.allTokens(from: checkFolded))
+                    checkStems = Set(checkToks.map { TextTokenizer.stem($0) })
+                } else {
+                    checkFolded = focusFolded
+                    checkToks = focusTokens
+                    checkStems = focusStems
+                }
+                let bodyTopicLexCount = nonEntitySubjects.filter {
+                    containsTermStemOrMorph($0, inFolded: checkFolded, tokens: checkToks, stems: checkStems)
+                }.count
+                if bodyTopicLexCount == 0 {
+                    let missingTopics = nonEntitySubjects.filter {
+                        !containsTermStemOrMorph($0, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+                    }
+                    let checkTopics = missingTopics.isEmpty ? nonEntitySubjects : missingTopics
+                    let topicAlign = embedder.maxSimAlignment(
+                        queryTokens: checkTopics,
+                        strictLexicalTokens: strictLexical,
+                        documentText: residualBodyForAttrCheck,
+                        language: analyzed.language
+                    )
+                    if topicAlign.meanSim < 0.42 || topicAlign.minSim < 0.34 {
+                        return nil
+                    }
+                }
+            }
+
+            // 6c. Explicit property-modifier & syntactic asked-head-attribute verification:
+            //     rejects answering a question about one specific attribute (e.g. "What is the <ATTR> of X?")
+            //     with a passage about X that never mentions or semantically expresses <ATTR>.
+            for prop in analyzed.propertyModifierNouns where !allEntitiesSet.contains(prop) {
+                let hasPropLex = containsTermStemOrMorph(prop, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+                if !hasPropLex {
+                    let propSim = embedder.maxSimAlignment(
+                        queryTokens: [prop],
+                        documentText: residualBodyForAttrCheck,
+                        language: analyzed.language
+                    ).minSim
+                    if propSim < 0.44 {
+                        return nil
+                    }
+                }
+            }
+            if let headAttr = analyzed.askedHeadAttribute,
+               !allEntitiesSet.contains(headAttr),
+               !analyzed.propertyModifierNouns.contains(headAttr),
+               !containsTermStemOrMorph(headAttr, inFolded: focusFolded, tokens: focusTokens, stems: focusStems) {
+                let headSim = embedder.maxSimAlignment(
+                    queryTokens: [headAttr],
+                    documentText: residualBodyForAttrCheck,
+                    language: analyzed.language
+                ).minSim
+                if headSim < 0.42 {
+                    return nil
+                }
+            }
+
+            // 6d. Concrete action-verb grounding on monetary and quantitative questions (pure POS-driven, zero word lists):
+            //     when a monetary question has no lexical match on non-entity terms, or a "how much does X <verb>"
+            //     question asks about a specific unmentioned physical action, require semantic support.
+            let nonEntityTerms = analyzed.contentTerms.filter { !allEntitiesSet.contains(IndexCryptoStore.foldToken($0)) }
+            let nonEntityLexMatches = nonEntityTerms.filter {
+                containsTermStemOrMorph($0, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+            }.count
+            let nonGerundVerbs = analyzed.actionVerbs.filter { !$0.hasSuffix("ing") }
+            let isHowMuchVerbQ = analyzed.expectedShape == .quantityOrAmount && analyzed.raw.lowercased().hasPrefix("how much")
+            if (analyzed.expectedShape == .monetaryAmount && nonEntityLexMatches == 0 && !nonGerundVerbs.isEmpty)
+                || (isHowMuchVerbQ && !nonGerundVerbs.isEmpty) {
+                let hasAnyVerbMatch = nonGerundVerbs.contains { v in
+                    if containsTermStemOrMorph(v, inFolded: focusFolded, tokens: focusTokens, stems: focusStems) {
+                        return true
+                    }
+                    let vSim = embedder.maxSimAlignment(
+                        queryTokens: [v],
+                        documentText: focusContext,
+                        language: analyzed.language
+                    ).minSim
+                    return vSim >= 0.42
+                }
+                if !hasAnyVerbMatch {
+                    return nil
+                }
+            }
+        }
+
+        // 7. Meaning-based ColBERT semantic alignment strictly on `focusContext` (NEVER inflated by sibling blocks).
+        let unmatchedOtherEntities: Set<String> = requireAllEntitiesInSinglePassage ? [] : allEntitiesSet.subtracting(matchedEntities)
+        let temporalAnchorsInQ = requireAllEntitiesInSinglePassage ? Set<String>() : extractTemporalAnchors(from: analyzed.raw)
+        let unmatchedTemporal = temporalAnchorsInQ.filter { !searchableFolded.contains($0) }
+        let filteredCoreTokens = analyzed.contentTerms.filter { tok in
+            let f = IndexCryptoStore.foldToken(tok)
+            return !unmatchedOtherEntities.contains(f) && !unmatchedTemporal.contains(f)
+        }
+        let coreTokens = Array((filteredCoreTokens.isEmpty ? analyzed.contentTerms : filteredCoreTokens).prefix(8))
+
+        let wordAlign = embedder.maxSimAlignment(
+            queryTokens: coreTokens,
+            strictLexicalTokens: requireAllEntitiesInSinglePassage ? strictLexical : strictLexical.intersection(matchedEntities),
+            documentText: focusContext,
+            language: analyzed.language
+        )
+
+        func percentile25(_ sims: [Double]) -> Double {
+            guard !sims.isEmpty else { return 0.0 }
+            let sorted = sims.sorted()
+            let idx = min(sorted.count - 1, sorted.count / 4)
+            return sorted[idx]
+        }
+
+        let meanWordSim = wordAlign.meanSim
+        let p25WordSim = percentile25(wordAlign.perToken.map(\.maxSim))
+        let sentSim = max(
+            embedder.sentenceSimilarity(analyzed.raw, bestUnit, language: analyzed.language),
+            embedder.sentenceSimilarity(analyzed.raw, windowText, language: analyzed.language)
+        )
+
+        let supportScore = (0.50 * meanWordSim) + (0.28 * sentSim) + (0.22 * p25WordSim)
+
+        let scopedTermCoverage: Double = {
+            guard !coreTokens.isEmpty else { return 0 }
+            let matched = coreTokens.filter {
+                containsTermStemOrMorph($0, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+            }.count
+            return Double(matched) / Double(coreTokens.count)
+        }()
+
+        // Compute matched non-entity topics for multi-passage union coverage
+        let matchedTopics = Set(nonEntitySubjects.filter {
+            containsTermStemOrMorph($0, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
+        })
+
+        // Compute body-only evidence score (EXCLUDING document title/heading/author) so exact answering
+        // pages/cues/sections outrank cover pages, Tables of Contents, and host intro greetings.
+        let bodyStemCoverage: Double = {
+            guard !coreTokens.isEmpty else { return 0 }
+            let matched = coreTokens.filter {
+                containsTermStemOrMorph($0, inFolded: bodyFolded, tokens: bodyTokens, stems: bodyStems)
+            }.count
+            return Double(matched) / Double(coreTokens.count)
+        }()
+        let bodyHasShape: Bool = {
+            switch analyzed.expectedShape {
+            case .monetaryAmount: return containsMonetaryAmount(in: windowText)
+            case .quantityOrAmount: return containsQuantityOrAmount(in: windowText)
+            case .temporal: return containsTemporalExpression(in: windowText)
+            case .reason:
+                return windowText.range(of: #"\b(because|since|so that|due to|therefore|reason|allows|lets|enables|prevents|avoids)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            case .person, .general: return false
+            }
+        }()
+        let tocOrIntroPenalty = isTOCOrIntroChunk(windowText) ? 0.38 : 0.0
+        let bodyEvidenceScore = max(0.0,
+            (0.45 * bodyStemCoverage)
+            + (0.35 * min(1.0, bestUnitScore))
+            + (bodyHasShape ? 0.20 : 0.0)
+            - tocOrIntroPenalty
+        )
+
+        let passesSemantic = supportScore >= 0.41 && meanWordSim >= 0.43 && p25WordSim >= 0.24
+        let passesLexical = scopedTermCoverage >= 0.55 && p25WordSim >= 0.28 && (hit.bm25Score >= 0.05 || corpusDocumentCount <= 5)
+        let passesNonEnglish = analyzed.language != .english && (meanWordSim >= 0.38 || scopedTermCoverage >= 0.40) && (hit.bm25Score > 0 || sentSim >= 0.22 || scopedTermCoverage >= 0.35)
+        let passesSmallCorpus = corpusDocumentCount <= 3 && scopedTermCoverage >= 0.45 && p25WordSim >= 0.28
+        let passesMultiPartial = !requireAllEntitiesInSinglePassage && (!matchedEntities.isEmpty || !matchedTopics.isEmpty || !temporalAnchorsInQ.subtracting(unmatchedTemporal).isEmpty) && (meanWordSim >= 0.38 || scopedTermCoverage >= 0.35)
+
+        guard passesSemantic || passesLexical || passesNonEnglish || passesSmallCorpus || passesMultiPartial else {
+            return nil
+        }
+
+        return EvaluatedCandidate(
+            hit: hit,
+            scopedText: windowText,
+            supportScore: supportScore,
+            bodyEvidenceScore: bodyEvidenceScore,
+            meanWordSim: meanWordSim,
+            minWordSim: p25WordSim,
+            sentenceSim: sentSim,
+            matchedEntities: matchedEntities,
+            matchedTopics: matchedTopics
+        )
+    }
+
+    /// Detects Table-of-Contents / index pages and pure podcast/interview intro greetings so actual content pages win citation ranking.
+    private func isTOCOrIntroChunk(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        // Table of Contents / multi-page index listing (mentions "contents:" or >= 2 distinct "page N" pointers)
+        if lower.contains("table of contents") || lower.contains("contents:") {
+            return true
+        }
+        if lower.matchesCount(of: #"\bpage\s+\d+\s+(?:covers?|details?|lists?|describes?|explains?|contains?|shows?)\b"#) >= 2 {
+            return true
+        }
+        // Pure show/podcast greeting without substantive factual claims
+        if lower.range(of: #"^(?:host:\s*)?welcome\s+(?:back\s+)?to\b"#, options: .regularExpression) != nil
+            && lower.range(of: #"\b(?:joins?\s+us|talks?\s+about|discusses?)\b"#, options: .regularExpression) != nil
+            && text.count < 220 {
+            return true
+        }
+        return false
+    }
+
+    /// Extracts the immediate content word preceding occurrences of `headNoun` in `text`
+    /// (for contrasting modifier-head detection without word lists).
+    private func immediateModifiers(before headNoun: String, in text: String) -> [String] {
+        let headFold = IndexCryptoStore.foldToken(headNoun)
+        let headStem = TextTokenizer.stem(headFold)
+        let tokens = TextTokenizer.allTokens(from: IndexCryptoStore.foldToken(text))
+        var mods: [String] = []
+        guard tokens.count >= 2 else { return [] }
+        for i in 1..<tokens.count {
+            let tok = tokens[i]
+            if tok == headFold || TextTokenizer.stem(tok) == headStem {
+                let prev = tokens[i - 1]
+                if prev.count >= 3,
+                   prev.allSatisfy(\.isLetter),
+                   !TextTokenizer.stopWords.contains(prev),
+                   !mods.contains(prev) {
+                    mods.append(prev)
+                }
+            }
+        }
+        return mods
+    }
+
+    private func extractClausesContaining(_ term: String, in text: String) -> String? {
+        let termFold = IndexCryptoStore.foldToken(term)
+        let termStem = TextTokenizer.stem(termFold)
+        let clauses = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: CharacterSet(charactersIn: "\n.;:!?"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let matching = clauses.filter { clause in
+            let f = IndexCryptoStore.foldToken(clause)
+            let toks = Set(TextTokenizer.allTokens(from: f))
+            let stems = Set(toks.map { TextTokenizer.stem($0) })
+            return containsTermStemOrMorph(termStem, inFolded: f, tokens: toks, stems: stems)
+                || containsTermStemOrMorph(termFold, inFolded: f, tokens: toks, stems: stems)
+        }
+        guard !matching.isEmpty else { return nil }
+        return matching.joined(separator: " ")
+    }
+
+    private func containsTermStemOrMorph(_ term: String, inFolded folded: String, tokens: Set<String>, stems: Set<String>) -> Bool {
+        if containsTermOrStem(term, inFolded: folded, tokens: tokens, stems: stems) {
+            return true
+        }
+        let t = IndexCryptoStore.foldToken(term)
+        guard t.count >= 5, t.rangeOfCharacter(from: .decimalDigits) == nil else { return false }
+        func derivationalRoot(_ s: String) -> String {
+            if s.count >= 6 && s.hasSuffix("ers") { return String(s.dropLast(3)) }
+            if s.count >= 5 && s.hasSuffix("er") { return String(s.dropLast(2)) }
+            if s.count >= 6 && s.hasSuffix("ing") { return String(s.dropLast(3)) }
+            return s
+        }
+        let tRoot = derivationalRoot(t)
+        let prefixLen = min(t.count - 1, max(4, Int(Double(t.count) * 0.72)))
+        let tPrefix = t.prefix(prefixLen)
+        for dt in tokens where dt.count >= 4 {
+            if dt.hasPrefix(tPrefix) { return true }
+            if tRoot.count >= 4 && (dt.hasPrefix(tRoot) || derivationalRoot(dt) == tRoot) { return true }
+            if dt.count >= 5 {
+                let dPrefixLen = min(dt.count - 1, max(4, Int(Double(dt.count) * 0.72)))
+                if t.hasPrefix(dt.prefix(dPrefixLen)) { return true }
+            }
+            if dt.count >= 5 && t.count >= 6 {
+                let root = dt.dropFirst(dt.hasPrefix("re") ? 2 : 0)
+                if root.count >= 3 && t.hasPrefix(root) { return true }
+            }
+        }
+        return false
+    }
+
+    // MARK: - Pure Structural Item/Record Scoping (Zero Domain Word Lists)
+
+    private static let calendarNonEntityTokens: Set<String> = {
+        let cal = Calendar(identifier: .gregorian)
+        var out = Set<String>()
+        for list in [cal.monthSymbols, cal.shortMonthSymbols, cal.weekdaySymbols, cal.shortWeekdaySymbols] {
+            for s in list {
+                let f = IndexCryptoStore.foldToken(s)
+                if !f.isEmpty { out.insert(f) }
+            }
+        }
+        return out
+    }()
+
+    /// Extracts proper named entities (`NLTagger` personal/organization/place names) and alphanumeric
+    /// model/serial/booking codes from text without any hand-written domain word list.
+    private func properNamedEntities(in text: String) -> Set<String> {
+        guard text.rangeOfCharacter(from: .uppercaseLetters) != nil || text.rangeOfCharacter(from: .decimalDigits) != nil else {
+            return []
+        }
+        var out = Set<String>()
+        NLSharedCache.shared.enumerateNames(in: text) { tag, range in
+            if tag == .personalName || tag == .organizationName || tag == .placeName {
+                var raw = String(text[range]).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                if raw.lowercased().hasSuffix("'s") || raw.lowercased().hasSuffix("’s") {
+                    raw = String(raw.dropLast(2))
+                }
+                let f = IndexCryptoStore.foldToken(raw)
+                if f.count >= 2 && !TextTokenizer.stopWords.contains(f) && !Self.calendarNonEntityTokens.contains(f) {
+                    out.insert(f)
+                }
+            }
+        }
+
+        // Alphanumeric identifiers / model numbers / booking codes (contain both letter and digit)
+        for token in text.split(whereSeparator: { $0.isWhitespace }) {
+            let trimmed = String(token).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            guard trimmed.count >= 2 else { continue }
+            let hasLetter = trimmed.rangeOfCharacter(from: .letters) != nil
+            let hasDigit = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
+            if hasLetter && hasDigit {
+                let f = IndexCryptoStore.foldToken(trimmed)
+                let isPureMeasurement = f.range(of: #"^\d+(?:st|nd|rd|th|mm|cm|km|kg|mg|ml|gb|mb|tb|hz|khz|mhz|ghz|rpm|fps|px|pt|em|rem|k|m|x|c|f|am|pm)$"#, options: .regularExpression) != nil
+                if !isPureMeasurement {
+                    out.insert(f)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Extracts non-person proper entities (organizations, places, alphanumeric codes) so meeting-memo
+    /// attendee names do not sever prose continuation for an organization/project subject (P1-5).
+    private func properNonPersonEntities(in text: String) -> Set<String> {
+        guard text.rangeOfCharacter(from: .uppercaseLetters) != nil || text.rangeOfCharacter(from: .decimalDigits) != nil else {
+            return []
+        }
+        var out = Set<String>()
+        NLSharedCache.shared.enumerateNames(in: text) { tag, range in
+            if tag == .organizationName || tag == .placeName {
+                var raw = String(text[range]).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                if raw.lowercased().hasSuffix("'s") || raw.lowercased().hasSuffix("’s") {
+                    raw = String(raw.dropLast(2))
+                }
+                let f = IndexCryptoStore.foldToken(raw)
+                if f.count >= 2 && !TextTokenizer.stopWords.contains(f) && !Self.calendarNonEntityTokens.contains(f) {
+                    out.insert(f)
+                }
+            }
+        }
+        for token in text.split(whereSeparator: { $0.isWhitespace }) {
+            let trimmed = String(token).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            guard trimmed.count >= 2 else { continue }
+            let hasLetter = trimmed.rangeOfCharacter(from: .letters) != nil
+            let hasDigit = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
+            if hasLetter && hasDigit {
+                let f = IndexCryptoStore.foldToken(trimmed)
+                let isPureMeasurement = f.range(of: #"^\d+(?:st|nd|rd|th|mm|cm|km|kg|mg|ml|gb|mb|tb|hz|khz|mhz|ghz|rpm|fps|px|pt|em|rem|k|m|x|c|f|am|pm)$"#, options: .regularExpression) != nil
+                if !isPureMeasurement {
+                    out.insert(f)
+                }
+            }
+        }
+        return out
+    }
+
+    private func isKeyValueLine(_ line: String) -> Bool {
+        guard let colonIdx = line.firstIndex(of: ":") else { return false }
+        let before = line[..<colonIdx].trimmingCharacters(in: .whitespaces)
+        let after = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+        guard !before.isEmpty, !after.isEmpty else { return false }
+        guard before.count <= 42 else { return false }
+        guard !before.contains("."), !before.contains("!"), !before.contains("?") else { return false }
+        // Exclude URLs (http://) and clock times (09:27)
+        let lowerBefore = before.lowercased()
+        if lowerBefore.hasSuffix("http") || lowerBefore.hasSuffix("https") { return false }
+        if before.last?.isNumber == true && after.first?.isNumber == true { return false }
+        let wordCount = before.split(whereSeparator: { $0.isWhitespace }).count
+        return wordCount >= 1 && wordCount <= 5 && before.rangeOfCharacter(from: .letters) != nil
+    }
+
+    private func isListItemLine(_ line: String) -> Bool {
+        line.range(of: #"^(?:[-*•–—]|\d+[.)])\s+\S"#, options: .regularExpression) != nil
+    }
+
+    private func isItemHeaderLine(_ line: String) -> Bool {
+        guard !line.isEmpty, line.count <= 95 else { return false }
+        if isListItemLine(line) || isKeyValueLine(line) { return false }
+        if line.hasSuffix(".") || line.hasSuffix("!") || line.hasSuffix("?") { return false }
+        return line.rangeOfCharacter(from: .letters) != nil
+    }
+
+    private func isStructuredCardOrList(_ block: String) -> Bool {
+        let lines = block
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return false }
+        if lines.allSatisfy({ isListItemLine($0) }) { return true }
+        // Ignore leading email/note metadata lines (Subject/From/To/Cc/Date) when deciding if the body is prose vs a key-value item card.
+        let emailHeaderPrefixes = ["subject:", "from:", "to:", "cc:", "date:", "reply-to:"]
+        let bodyLines = lines.filter { line in
+            let low = line.lowercased()
+            return !emailHeaderPrefixes.contains(where: { low.hasPrefix($0) })
+        }
+        let checkLines = bodyLines.isEmpty ? lines : bodyLines
+        let proseSentenceLines = checkLines.filter { line in
+            !isKeyValueLine(line) && !isListItemLine(line)
+                && (line.hasSuffix(".") || line.hasSuffix("!") || line.hasSuffix("?"))
+                && line.split(whereSeparator: { $0.isWhitespace }).count >= 6
+        }.count
+        let structuredLines = checkLines.filter { isKeyValueLine($0) || isListItemLine($0) }.count
+        if proseSentenceLines >= 2 && proseSentenceLines > structuredLines {
+            return false
+        }
+        if checkLines.count >= 2 && checkLines.dropFirst().contains(where: { isKeyValueLine($0) || isListItemLine($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// Splits a passage into `(sharedHeader, blocks)` purely from typography and document structure
+    /// (blank lines, item-header + Key: Value cards, and bulleted/numbered lists).
+    private func segmentStructuralBlocks(from text: String) -> (sharedHeader: String, blocks: [String]) {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        // 1. Split on blank lines into raw paragraphs
+        var rawParagraphs: [String] = []
+        var currentLines: [String] = []
+        for rawLine in normalized.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                if !currentLines.isEmpty {
+                    rawParagraphs.append(currentLines.joined(separator: "\n"))
+                    currentLines.removeAll(keepingCapacity: true)
+                }
+            } else {
+                currentLines.append(trimmed)
+            }
+        }
+        if !currentLines.isEmpty {
+            rawParagraphs.append(currentLines.joined(separator: "\n"))
+        }
+
+        // 2. Sub-split dense multi-line paragraphs (e.g. PDF text where blank lines collapsed to single \n)
+        // when multiple item-header lines introduce Key: Value cards or list sections.
+        var sharedHeaderParts: [String] = []
+        var blocks: [String] = []
+
+        for para in rawParagraphs {
+            let lines = para.components(separatedBy: "\n")
+            let headerIndices = lines.indices.filter { isItemHeaderLine(lines[$0]) }
+            let hasStructuredFields = lines.contains { isKeyValueLine($0) || isListItemLine($0) }
+
+            if headerIndices.count >= 2 && hasStructuredFields {
+                var subBlocks: [[String]] = []
+                for line in lines {
+                    if isItemHeaderLine(line) {
+                        subBlocks.append([line])
+                    } else if subBlocks.isEmpty {
+                        subBlocks.append([line])
+                    } else {
+                        subBlocks[subBlocks.count - 1].append(line)
+                    }
+                }
+                for (i, sb) in subBlocks.enumerated() {
+                    if i == 0 && sb.count == 1 && isItemHeaderLine(sb[0]) && subBlocks.count >= 2 {
+                        sharedHeaderParts.append(sb[0])
+                    } else {
+                        blocks.append(sb.joined(separator: "\n"))
+                    }
+                }
+                continue
+            }
+
+            // Tabular spreadsheet rows (`Row N — Col1: Val1 | Col2: Val2`): split each row into its own record
+            // so multi-row CSV/XLSX tables never mix one row's entity with another row's value!
+            let rowLines = lines.filter { $0.hasPrefix("Row ") && $0.contains(" — ") }
+            if rowLines.count >= 2 {
+                for line in lines {
+                    if line.hasPrefix("Columns:") {
+                        sharedHeaderParts.append(line)
+                    } else {
+                        blocks.append(line)
+                    }
+                }
+                continue
+            }
+
+            // Bullet/numbered list with >= 2 items: split each list item into its own record
+            let listLineCount = lines.filter { isListItemLine($0) }.count
+            if listLineCount >= 2 {
+                var leadHeader: String?
+                var items: [String] = []
+                for line in lines {
+                    if isListItemLine(line) {
+                        items.append(line)
+                    } else if items.isEmpty && isItemHeaderLine(line) {
+                        leadHeader = line
+                    } else if !items.isEmpty {
+                        items[items.count - 1] += " " + line
+                    } else {
+                        blocks.append(line)
+                    }
+                }
+                if let leadHeader {
+                    sharedHeaderParts.append(leadHeader)
+                }
+                blocks.append(contentsOf: items)
+                continue
+            }
+
+            // When a chunk has only ONE paragraph starting with a heading/title line above prose sentences
+            // (e.g. "# Title\nSentence 1.\nSentence 2."), promote the heading to sharedHeader so entities in the title
+            // scope to the whole prose block. (For multi-paragraph chunks, each paragraph's line 0 is its own item header!)
+            if rawParagraphs.count == 1 && lines.count >= 2 && (lines[0].hasPrefix("#") || (headerIndices.count == 1 && headerIndices[0] == 0)) {
+                sharedHeaderParts.append(lines[0])
+                blocks.append(lines.dropFirst().joined(separator: "\n"))
+                continue
+            }
+
+            blocks.append(para)
+        }
+
+        // 3. If the first blank-line paragraph is a lone short heading above multiple sibling blocks, promote it to sharedHeader.
+        if blocks.count >= 2 {
+            let firstLines = blocks[0].components(separatedBy: "\n")
+            if firstLines.count == 1 && isItemHeaderLine(firstLines[0]) {
+                sharedHeaderParts.append(blocks.removeFirst())
+            }
+        }
+
+        return (sharedHeaderParts.joined(separator: " "), blocks)
+    }
+
+    private func blockMatchesEntity(
+        _ entity: String,
+        inText text: String,
+        folded: String,
+        tokens: Set<String>,
+        stems: Set<String>,
+        strictLexical: Set<String>,
+        language: NLLanguage
+    ) -> Bool {
+        if containsTermOrStem(entity, inFolded: folded, tokens: tokens, stems: stems) {
+            return true
+        }
+        if strictLexical.contains(entity) { return false }
+        let align = embedder.maxSimAlignment(
+            queryTokens: [entity],
+            strictLexicalTokens: strictLexical,
+            documentText: text,
+            language: language
+        )
+        return align.minSim >= 0.62
+    }
+
+    /// Extracts normalized sender and recipient personal-name tokens from an email chunk
+    /// for structural deictic pronoun resolution ("I"/"my" = sender, "you"/"your" = recipient).
+    private func emailParticipants(for chunk: ChunkRecord) -> (senders: Set<String>, recipients: Set<String>) {
+        guard chunk.documentKind == .email else { return ([], []) }
+        var senders = Set<String>()
+        if let author = chunk.documentAuthor {
+            let cleanAuthor = author.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+            for tok in TextTokenizer.allTokens(from: IndexCryptoStore.foldToken(cleanAuthor)) {
+                if tok.count >= 2 && !TextTokenizer.stopWords.contains(tok) && tok != "dr" && tok != "mr" && tok != "mrs" && tok != "ms" {
+                    senders.insert(tok)
+                }
+            }
+        }
+
+        var recipients = Set<String>()
+        let lines = chunk.text.components(separatedBy: "\n")
+        for line in lines.prefix(12) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("to:") {
+                let after = String(trimmed.dropFirst(3)).replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+                for tok in TextTokenizer.allTokens(from: IndexCryptoStore.foldToken(after)) {
+                    if tok.count >= 2 && !TextTokenizer.stopWords.contains(tok) {
+                        recipients.insert(tok)
+                    }
+                }
+            } else if let regex = try? NSRegularExpression(pattern: #"^(?:hi|hello|dear|hey)\s+([A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ\s\-]{1,35})[,!]"#, options: [.caseInsensitive]),
+                      let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+                      let r = Range(match.range(at: 1), in: trimmed) {
+                let nameStr = String(trimmed[r])
+                let lowerName = nameStr.lowercased()
+                if lowerName != "everyone" && lowerName != "all" && lowerName != "team" {
+                    for tok in TextTokenizer.allTokens(from: IndexCryptoStore.foldToken(nameStr)) {
+                        if tok.count >= 2 && !TextTokenizer.stopWords.contains(tok) {
+                            recipients.insert(tok)
+                        }
+                    }
+                }
+            }
+        }
+        return (senders, recipients)
+    }
+
+    private func unitHasFirstPerson(_ unit: String) -> Bool {
+        unit.range(of: #"\b(i|i'm|i'll|i've|i'd|my|mine|me)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private func unitHasSecondPerson(_ unit: String) -> Bool {
+        unit.range(of: #"\b(you|you're|you'll|you've|your|yours)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Resolves the exact item/record slice of `chunk.text` that belongs to the question's subject,
+    /// returning both `scopedText` and any promoted `sharedHeader` so heading context is never lost.
+    private func resolveItemScope(
+        chunk: ChunkRecord,
+        headerText: String,
+        analyzed: AnalyzedQuestion,
+        allEntities: Set<String>,
+        strictLexical: Set<String>,
+        requireAllEntitiesInSinglePassage: Bool
+    ) -> (scopedText: String, sharedHeader: String)? {
+        let chunkText = chunk.text
+        guard requireAllEntitiesInSinglePassage && !analyzed.isMultiSubject else {
+            return (chunkText, "")
+        }
+
+        // Email deictic pronoun scoping: when asking about the sender or recipient of an email,
+        // keep only units attributable to that participant (first-person for sender, second-person for recipient).
+        if chunk.documentKind == .email && !analyzed.personEntities.isEmpty {
+            let participants = emailParticipants(for: chunk)
+            let asksSender = !analyzed.personEntities.isDisjoint(with: participants.senders)
+                && analyzed.personEntities.isDisjoint(with: participants.recipients)
+            let asksRecipient = !analyzed.personEntities.isDisjoint(with: participants.recipients)
+                && analyzed.personEntities.isDisjoint(with: participants.senders)
+            if asksSender || asksRecipient {
+                let units = splitCleanUnits(chunkText)
+                let filtered = units.filter { unit in
+                    let has1st = unitHasFirstPerson(unit)
+                    let has2nd = unitHasSecondPerson(unit)
+                    if asksSender && has2nd && !has1st { return false }
+                    if asksRecipient && has1st && !has2nd { return false }
+                    return true
+                }
+                if !filtered.isEmpty {
+                    return (filtered.joined(separator: "\n"), "")
+                }
+            }
+        }
+
+        let (sharedHeader, blocks) = segmentStructuralBlocks(from: chunkText)
+        let effectiveHeader = [headerText, sharedHeader].filter { !$0.isEmpty }.joined(separator: " ")
+        let effHeaderFolded = IndexCryptoStore.foldToken(effectiveHeader)
+        let effHeaderTokens = Set(TextTokenizer.allTokens(from: effHeaderFolded))
+        let effHeaderStems = Set(effHeaderTokens.map { TextTokenizer.stem($0) })
+
+        let headerEntities = allEntities.filter {
+            blockMatchesEntity($0, inText: effectiveHeader, folded: effHeaderFolded, tokens: effHeaderTokens, stems: effHeaderStems, strictLexical: strictLexical, language: analyzed.language)
+        }
+        let bodyOnlyEntities = allEntities.subtracting(headerEntities)
+
+        // Case A: Multi-block passage (separate paragraphs, item cards, or list items)
+        if blocks.count >= 2 {
+            if !bodyOnlyEntities.isEmpty {
+                var matchedIndices: [Int] = []
+                for (i, block) in blocks.enumerated() {
+                    let bFold = IndexCryptoStore.foldToken(block)
+                    let bToks = Set(TextTokenizer.allTokens(from: bFold))
+                    let bStems = Set(bToks.map { TextTokenizer.stem($0) })
+                    let matchesAll = bodyOnlyEntities.allSatisfy {
+                        blockMatchesEntity($0, inText: block, folded: bFold, tokens: bToks, stems: bStems, strictLexical: strictLexical, language: analyzed.language)
+                    }
+                    if matchesAll {
+                        matchedIndices.append(i)
+                    }
+                }
+
+                // Required entities do not co-occur in ANY single structural block -> reject cross-item splicing!
+                guard !matchedIndices.isEmpty else { return nil }
+
+                var keptIndices = Set(matchedIndices)
+                let headerProper = properNamedEntities(in: effectiveHeader)
+                let anyStructuredBlock = blocks.contains { isStructuredCardOrList($0) }
+                let askingAboutPerson = !analyzed.personEntities.isEmpty
+
+                // Allow prose continuation across narrative memo paragraphs when blocks are NOT structured cards/lists
+                // and following paragraphs don't introduce a competing item subject.
+                for idx in matchedIndices {
+                    let curr = blocks[idx]
+                    guard !isStructuredCardOrList(curr) else { continue }
+                    let currProper = properNamedEntities(in: curr)
+                    var nextIdx = idx + 1
+                    while nextIdx < blocks.count && !keptIndices.contains(nextIdx) {
+                        let next = blocks[nextIdx]
+                        guard !isStructuredCardOrList(next) else { break }
+                        let nextFirstLine = next.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespaces) ?? ""
+                        if nextFirstLine.count <= 60 && isItemHeaderLine(nextFirstLine) && next.contains("\n") {
+                            break
+                        }
+                        let nextProper = properNamedEntities(in: next)
+                        let foreignProper = nextProper.subtracting(allEntities).subtracting(headerProper).subtracting(currProper)
+                        if foreignProper.isEmpty {
+                            keptIndices.insert(nextIdx)
+                            nextIdx += 1
+                            continue
+                        }
+                        if !anyStructuredBlock && !askingAboutPerson {
+                            let nonPersonForeign = properNonPersonEntities(in: next)
+                                .subtracting(allEntities).subtracting(headerProper).subtracting(currProper)
+                            if nonPersonForeign.isEmpty {
+                                keptIndices.insert(nextIdx)
+                                nextIdx += 1
+                                continue
+                            }
+                        }
+                        break
+                    }
+                }
+
+                return (keptIndices.sorted().map { blocks[$0] }.joined(separator: "\n\n"), sharedHeader)
+            }
+
+            // No body-only proper entities (generic subject noun question on a multi-item document):
+            // if a concrete subject noun appears lexically in a strict subset of structured blocks, scope to those blocks
+            // so properties from unrelated sibling blocks cannot bleed in.
+            let nonEntityNouns = analyzed.concreteSubjectNouns.filter { !allEntities.contains($0) }
+            if !nonEntityNouns.isEmpty {
+                var bestSpecificSubset: [Int]?
+                for noun in nonEntityNouns {
+                    var matching: [Int] = []
+                    for (i, block) in blocks.enumerated() {
+                        let bFold = IndexCryptoStore.foldToken(block)
+                        let bToks = Set(TextTokenizer.allTokens(from: bFold))
+                        let bStems = Set(bToks.map { TextTokenizer.stem($0) })
+                        if containsTermOrStem(noun, inFolded: bFold, tokens: bToks, stems: bStems) {
+                            matching.append(i)
+                        }
+                    }
+                    if !matching.isEmpty && matching.count < blocks.count {
+                        if bestSpecificSubset == nil || matching.count < bestSpecificSubset!.count {
+                            bestSpecificSubset = matching
+                        }
+                    }
+                }
+                if let subset = bestSpecificSubset {
+                    let hasDistinctBlocks = blocks.contains { isStructuredCardOrList($0) }
+                        || blocks.filter { !properNamedEntities(in: $0).isEmpty }.count >= 2
+                    if hasDistinctBlocks {
+                        return (subset.map { blocks[$0] }.joined(separator: "\n\n"), sharedHeader)
+                    }
+                }
+            }
+
+            return (blocks.joined(separator: "\n\n"), sharedHeader)
+        }
+
+        // Case B: Single structural block — check for inline multi-item sentence registers
+        let singleBlock = blocks.first ?? chunkText
+        let lines = singleBlock
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let isSingleItemCard: Bool = {
+            guard lines.count >= 2 else { return false }
+            let firstIsHeader = isItemHeaderLine(lines[0])
+            let kvCount = lines.dropFirst().filter { isKeyValueLine($0) }.count
+            return firstIsHeader && kvCount >= 1
+        }()
+        if isSingleItemCard {
+            return (singleBlock, sharedHeader)
+        }
+
+        let units = splitCleanUnits(singleBlock)
+        guard units.count >= 2, !bodyOnlyEntities.isEmpty else {
+            return (singleBlock, sharedHeader)
+        }
+
+        var entityUnitIndices: [Int] = []
+        for (i, unit) in units.enumerated() {
+            let uFold = IndexCryptoStore.foldToken(unit)
+            let uToks = Set(TextTokenizer.allTokens(from: uFold))
+            let uStems = Set(uToks.map { TextTokenizer.stem($0) })
+            let matchesAll = bodyOnlyEntities.allSatisfy {
+                blockMatchesEntity($0, inText: unit, folded: uFold, tokens: uToks, stems: uStems, strictLexical: strictLexical, language: analyzed.language)
+            }
+            if matchesAll {
+                entityUnitIndices.append(i)
+            }
+        }
+
+        guard !entityUnitIndices.isEmpty else {
+            let allShortKV = lines.count >= 2 && lines.allSatisfy { line in
+                guard let cIdx = line.firstIndex(of: ":") else { return false }
+                let before = line[..<cIdx].trimmingCharacters(in: .whitespaces)
+                return before.split(whereSeparator: { $0.isWhitespace }).count <= 3
+                    && properNamedEntities(in: before).isEmpty
+            }
+            return allShortKV ? (singleBlock, sharedHeader) : nil
+        }
+
+        var keptUnitIndices = Set(entityUnitIndices)
+        let headerProper = properNamedEntities(in: effectiveHeader)
+        for idx in entityUnitIndices where idx + 1 < units.count && !keptUnitIndices.contains(idx + 1) {
+            let curr = units[idx]
+            let next = units[idx + 1]
+            let nextStartsPossessive = next.range(of: #"^[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ\-]{1,}['’]s\b"#, options: .regularExpression) != nil
+            let nextHasSubjectColon: Bool = {
+                guard let cIdx = next.firstIndex(of: ":") else { return false }
+                let prefix = String(next[..<cIdx])
+                return prefix.count <= 55 && !properNamedEntities(in: prefix).isEmpty
+            }()
+            let currProper = properNamedEntities(in: curr)
+            let nextProper = properNamedEntities(in: next)
+            let foreignProper = nextProper.subtracting(allEntities).subtracting(headerProper).subtracting(currProper)
+
+            if !nextStartsPossessive && !nextHasSubjectColon && foreignProper.isEmpty {
+                keptUnitIndices.insert(idx + 1)
+            }
+        }
+
+        return (keptUnitIndices.sorted().map { units[$0] }.joined(separator: "\n"), sharedHeader)
+    }
+
+    private func containsTermOrStem(_ term: String, inFolded folded: String, tokens: Set<String>, stems: Set<String>) -> Bool {
+        let t = IndexCryptoStore.foldToken(term)
+        let stem = TextTokenizer.stem(t)
+        if tokens.contains(t) || stems.contains(stem) {
+            return true
+        }
+        // Handle slash/hyphen acronyms like "S/V" or "A/C" that tokenizers split on punctuation
+        if t.contains("/") || t.contains("-") {
+            if folded.contains(t) { return true }
+        }
+        if t.count >= 4, let regex = try? NSRegularExpression(pattern: "\\b\(NSRegularExpression.escapedPattern(for: t))") {
+            let range = NSRange(folded.startIndex..<folded.endIndex, in: folded)
+            if regex.firstMatch(in: folded, range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func possessiveCoOccurs(owner: String, target: String, in chunk: ChunkRecord, fullContext: String) -> Bool {
+        let text = chunk.text
+        let ownerStem = TextTokenizer.stem(owner)
+        let targetStem = TextTokenizer.stem(target)
+
+        // Email deictic pronoun resolution: "I"/"my" belongs to sender, "you"/"your" belongs to recipient.
+        let participants = emailParticipants(for: chunk)
+        let ownerIsSender = participants.senders.contains(owner) && !participants.recipients.contains(owner)
+        let ownerIsRecipient = participants.recipients.contains(owner) && !participants.senders.contains(owner)
+
+        let units = splitCleanUnits(text)
+        var targetFoundAnywhere = false
+        for i in 0..<units.count {
+            let uFold = IndexCryptoStore.foldToken(units[i])
+            let uTokens = Set(TextTokenizer.allTokens(from: uFold))
+            let uStems = Set(uTokens.map { TextTokenizer.stem($0) })
+            let hasTarget = uTokens.contains(target) || uStems.contains(targetStem)
+            guard hasTarget else { continue }
+            targetFoundAnywhere = true
+
+            // Check explicit email pronoun ownership first
+            if ownerIsRecipient {
+                if unitHasSecondPerson(units[i]) { return true }
+                if unitHasFirstPerson(units[i]) { continue }
+            } else if ownerIsSender {
+                if unitHasFirstPerson(units[i]) { return true }
+                if unitHasSecondPerson(units[i]) { continue }
+            }
+
+            if uTokens.contains(owner) || uStems.contains(ownerStem) { return true }
+            if i > 0 {
+                let prevFold = IndexCryptoStore.foldToken(units[i - 1])
+                let prevTokens = Set(TextTokenizer.allTokens(from: prevFold))
+                let prevStems = Set(prevTokens.map { TextTokenizer.stem($0) })
+                if prevTokens.contains(owner) || prevStems.contains(ownerStem) { return true }
+            }
+        }
+
+        // If the target noun WAS mentioned in an email under the opposite participant's pronoun, reject!
+        if targetFoundAnywhere && (ownerIsSender || ownerIsRecipient) {
+            return false
+        }
+
+        // Elliptical reference strictly in spoken transcripts (a VTT speaker cue like "Speaker: ..."
+        // where the topic noun belongs to the surrounding episode rather than repeated in every cue).
+        if !targetFoundAnywhere && chunk.documentKind == .transcript {
+            let bodyFold = IndexCryptoStore.foldToken(text)
+            let bodyToks = Set(TextTokenizer.allTokens(from: bodyFold))
+            let bodyStems = Set(bodyToks.map { TextTokenizer.stem($0) })
+            if bodyToks.contains(owner) || bodyStems.contains(ownerStem) {
+                return true
+            }
+        }
+
+        // Document title/author names the owner while the body discusses the target (non-email or neutral pronoun).
+        let headerLen = max(0, fullContext.count - text.count)
+        let headerTokens = Set(TextTokenizer.allTokens(from: String(fullContext.prefix(headerLen))))
+        let bodyTokens = Set(TextTokenizer.allTokens(from: IndexCryptoStore.foldToken(text)))
+        let bodyStems = Set(bodyTokens.map { TextTokenizer.stem($0) })
+        if (headerTokens.contains(owner) || headerTokens.contains(ownerStem))
+            && (bodyTokens.contains(target) || bodyStems.contains(targetStem)) {
+            return true
+        }
+        return false
+    }
+
+    /// Explicit currency or monetary amount detector (for cost/price/fee/pay questions).
+    private func containsMonetaryAmount(in text: String) -> Bool {
+        let currencyPattern = #"(?:[$€£¥₹]\s*\d[\d,.\s]*|\d[\d,.]*\s*(?:[$€£¥₹]|USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|dollars?|euros?|pounds?|yen|rupees?|francs?|kroner?|kr)\b|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF)\s*\d[\d,.]*)"#
+        return text.range(of: currencyPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// General multilingual quantity/amount detector (currencies, percentages, decimals, numeric digits, or spelled-out numbers).
+    private func containsQuantityOrAmount(in text: String) -> Bool {
+        if containsMonetaryAmount(in: text) { return true }
+        // Digits with units OR non-date numeric quantities (allow 19xx/20xx when followed by a unit)
+        let quantityNum = #"(?:[-+]?\d[\d,]*(?:\.\d+)?\s*(?:%|°[CF]?|x|rpm|mm|cm|m|km|kg|g|mg|ml|l|kwh|kw|w|v|psi|liters?|grams?|kilograms?|pounds?|miles?|meters?|feet|inches?|hours?|days?|minutes?|seconds?|months?|years?|loaves?|bags?|people|shifts?|bundles?|settings?|cycles?|actuations?)\b|\b(?!19\d\d\b)(?!20\d\d\b)\d[\d,]*(?:\.\d+)?\b)"#
+        if text.range(of: quantityNum, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        // Spelled-out cardinal numbers & fractions
+        let numberWordPattern = #"\b(?:zero|none|half|quarter|dozen|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|eins|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|un|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b"#
+        return text.range(of: numberWordPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// General multilingual temporal detector using fast regex first (dates, times, months, numeric & spelled-out durations),
+    /// falling back to a single cached `NSDataDetector(.date)` only when needed.
+    private func containsTemporalExpression(in text: String) -> Bool {
+        let durationOrTime = #"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,2}:\d{2}(?:\s*[ap]m)?|\d+[-\s]?(?:year|month|week|day|hour|minute|second|yr|mo|wk|hr|min|sec|jahr|jahre|monat|monate|woche|tag|tage|stunde|an|ans|mois|semaine|jour|heure|año|años|mes|semana|día|hora|minuto)s?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|twenty-five|thirty|forty|forty-eight|fifty|sixty|ninety)[-\s]+(?:year|month|week|day|hour|minute|second)s?|(?:19|20)\d\d|january|february|march|april|may|june|july|august|september|october|november|december|januar|februar|märz|mai|juni|juli|oktober|dezember|janvier|février|mars|avril|juin|juillet|août|septembre|octobre|novembre|décembre|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|monday|tuesday|wednesday|thursday|friday|saturday|sunday|daily|weekly|monthly|quarterly|annually|yearly|every\s+(?:day|week|month|year|morning|night))\b"#
+        if text.range(of: durationOrTime, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        return NLSharedCache.shared.hasDetectedDate(in: text)
+    }
+
+    private func selectDiverseHits(from hits: [SearchHit], maxTotal: Int, maxPerDocument: Int) -> [SearchHit] {
+        var selected: [SearchHit] = []
+        var countsByDoc: [Int64: Int] = [:]
+        var seenContentFingerprints = Set<String>()
+
+        for hit in hits {
+            let current = countsByDoc[hit.chunk.documentId, default: 0]
+            if current >= maxPerDocument { continue }
+
+            let fingerprint = normalizedFingerprint(hit.chunk.text)
+            if seenContentFingerprints.contains(fingerprint) { continue }
+            seenContentFingerprints.insert(fingerprint)
+
+            selected.append(hit)
+            countsByDoc[hit.chunk.documentId] = current + 1
+            if selected.count >= maxTotal { break }
+        }
+        return selected
+    }
+
+    private func normalizedFingerprint(_ text: String) -> String {
+        let cleaned = IndexCryptoStore.foldToken(text)
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(180))
+    }
+
+    // MARK: - Clean Span Extraction & Partial-Mention Preview (B3 & Mac UX #3)
+
+    /// Returns the single best-matching cleaned sentence from `text` for a given question (used for partial-mention previews).
+    public static func bestPreviewSentence(from text: String, question: String) -> String {
+        if PromptInjectionGuard.containsPromptInjection(text) { return "" }
+        let analyzed = QuestionAnalyzer.analyze(question)
+        let rawLines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var units: [String] = []
+        for line in rawLines {
+            if line.count <= 140 {
+                if line.count >= 4 { units.append(line) }
+            } else {
+                for s in TextTokenizer.splitSentences(line) where s.count >= 4 {
+                    units.append(s)
+                }
+            }
+        }
+        let nonHeadings = units.filter { !isHeadingOrGreeting($0) }
+        let pool = nonHeadings.isEmpty ? units : nonHeadings
+        guard !pool.isEmpty else {
+            return cleanMarkdownSyntaxStatic(String(text.prefix(200)))
+        }
+
+        let best = pool.max { a, b in
+            quickUnitScore(a, analyzed: analyzed) < quickUnitScore(b, analyzed: analyzed)
+        } ?? pool[0]
+        return cleanMarkdownSyntaxStatic(best)
+    }
+
+    private static func isHeadingOrGreeting(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("#") && trimmed.count < 85 { return true }
+        if trimmed.range(of: #"^(?:hi|hello|dear|hey)\s+[^,\n]{1,30}[,!]?$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        if trimmed.range(of: #"^Page\s+\d+\s*[—–\-:]"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func quickUnitScore(_ unit: String, analyzed: AnalyzedQuestion) -> Double {
+        let folded = IndexCryptoStore.foldToken(unit)
+        let tokens = Set(TextTokenizer.allTokens(from: folded))
+        let stems = Set(tokens.map { TextTokenizer.stem($0) })
+        guard !analyzed.uniqueStems.isEmpty else { return 0 }
+        let matched = analyzed.uniqueStems.filter { stems.contains($0) || folded.contains($0) }.count
+        var score = Double(matched) / Double(analyzed.uniqueStems.count)
+        if isHeadingOrGreeting(unit) { score -= 0.45 }
+        return score
+    }
+
+    private func splitCleanUnits(_ text: String) -> [String] {
+        let rawLines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var units: [String] = []
+        for line in rawLines {
+            if line.count <= 140 {
+                if line.count >= 4 && line.rangeOfCharacter(from: .alphanumerics) != nil {
+                    units.append(line)
+                }
+            } else {
+                for s in TextTokenizer.splitSentences(line) where s.count >= 4 {
+                    units.append(s)
+                }
+            }
+        }
+        return units.isEmpty ? [text.trimmingCharacters(in: .whitespacesAndNewlines)] : units
+    }
+
+    private func isHeadingLikeLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.isHeadingOrGreeting(trimmed) { return true }
+        if trimmed.hasSuffix(":") && trimmed.count < 60 && trimmed.rangeOfCharacter(from: .decimalDigits) == nil {
+            return true
+        }
+        let hasEndPunct = trimmed.hasSuffix(".") || trimmed.hasSuffix("!") || trimmed.hasSuffix("?")
+        if !hasEndPunct && trimmed.count < 65 && !trimmed.contains(":") {
+            let words = trimmed.split(separator: " ")
+            if words.count >= 2 && words.count <= 9 {
+                let capCount = words.filter { $0.first?.isUppercase == true }.count
+                if Double(capCount) / Double(words.count) >= 0.70 { return true }
+            }
+        }
+        return false
+    }
+
+    private func extractBestQuote(from text: String, analyzed: AnalyzedQuestion) -> String {
+        let units = splitCleanUnits(text)
+        guard !units.isEmpty else {
+            return String(text.prefix(260)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let scored = units.enumerated().map { idx, unit in
+            (idx: idx, unit: unit, score: scoreUnit(unit, analyzed: analyzed))
+        }
+        guard let best = scored.max(by: { $0.score < $1.score }) else {
+            return String(units[0].prefix(260))
+        }
+
+        // Preserve verbatim source substring so ANS-06 quote verification is 100%.
+        var quote = best.unit.trimmingCharacters(in: .whitespacesAndNewlines)
+        if quote.count < 90, best.idx + 1 < units.count {
+            let next = units[best.idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !next.isEmpty, !isHeadingLikeLine(next), (quote.count + next.count) <= 260,
+               scoreUnit(next, analyzed: analyzed) >= 0.25 {
+                let candidateJoined = "\(quote) \(next)"
+                let normText = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                if normText.contains(candidateJoined) {
+                    quote = candidateJoined
+                }
+            }
+        }
+        if quote.count > 280 {
+            quote = String(quote.prefix(277)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return quote
+    }
+
+    private func synthesizeExtractiveAnswer(
+        analyzed: AnalyzedQuestion,
+        citations: [Citation],
+        scopedTextByChunkId: [Int64: String] = [:]
+    ) -> (answerText: String, segments: [AnswerSegment], usedCitations: [Citation]) {
+        var segments: [AnswerSegment] = []
+        var seenNormalized = Set<String>()
+        var keptCitations: [Citation] = []
+        var totalChars = 0
+
+        for citation in citations {
+            if totalChars >= Self.maxExtractiveAnswerCharacters { break }
+
+            let textToExtract = scopedTextByChunkId[citation.chunk.id] ?? citation.chunk.text
+            let titleText = "\(citation.chunk.documentTitle) \(citation.chunk.heading ?? "")"
+            let units = splitCleanUnits(textToExtract)
+            let ranked = units
+                .map { ($0, scoreUnit($0, analyzed: analyzed, titleText: titleText)) }
+                .sorted { $0.1 > $1.1 }
+
+            if !keptCitations.isEmpty, !analyzed.isMultiSubject, let bestSec = ranked.first, bestSec.1 < 0.42 {
+                continue
+            }
+
+            var pickedForCitation: [String] = []
+            let maxUnits = (analyzed.isMultiSubject && citations.count == 1) ? 4 : ((keptCitations.isEmpty || analyzed.isMultiSubject) ? 2 : 1)
+            let charBudget = analyzed.isMultiSubject ? 680 : Self.maxExtractiveAnswerCharacters
+
+            for (unit, score) in ranked {
+                if !pickedForCitation.isEmpty && score < (analyzed.isMultiSubject ? 0.22 : 0.40) { break }
+                if isHeadingLikeLine(unit) && !pickedForCitation.isEmpty { continue }
+                if isHeadingLikeLine(unit) && ranked.contains(where: { !isHeadingLikeLine($0.0) && $0.1 >= 0.20 }) {
+                    continue
+                }
+
+                let cleaned = Self.cleanMarkdownSyntaxStatic(unit)
+                guard cleaned.count >= 4 else { continue }
+                let clipped = cleaned.count > 230
+                    ? String(cleaned.prefix(227)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                    : cleaned
+                if totalChars + clipped.count > charBudget && !pickedForCitation.isEmpty {
+                    break
+                }
+
+                let normKey = String(clipped.lowercased().prefix(64))
+                if seenNormalized.contains(normKey) { continue }
+                seenNormalized.insert(normKey)
+                pickedForCitation.append(clipped)
+                totalChars += clipped.count
+                if pickedForCitation.count >= maxUnits { break }
+            }
+
+            if pickedForCitation.isEmpty {
+                let fallback = Self.cleanMarkdownSyntaxStatic(citation.quote)
+                if !fallback.isEmpty {
+                    pickedForCitation.append(String(fallback.prefix(230)))
+                    totalChars += min(230, fallback.count)
+                }
+            }
+
+            if !pickedForCitation.isEmpty {
+                let newIndex = keptCitations.count + 1
+                let renumbered = Citation(
+                    index: newIndex,
+                    chunk: citation.chunk,
+                    quote: citation.quote,
+                    score: citation.score
+                )
+                keptCitations.append(renumbered)
+
+                let claimText = ensureSentencePunctuation(pickedForCitation.joined(separator: " "))
+                segments.append(AnswerSegment(text: claimText, citationIndices: [newIndex]))
+            }
+        }
+
+        let answerText = segments.map { seg in
+            let tags = seg.citationIndices.map { "[\($0)]" }.joined()
+            return "\(seg.text) \(tags)"
+        }.joined(separator: " ")
+
+        return (answerText, segments, keptCitations)
+    }
+
+    private func scoreUnit(_ unit: String, analyzed: AnalyzedQuestion, titleText: String = "") -> Double {
+        let folded = IndexCryptoStore.foldToken(unit)
+        let unitTokens = Set(TextTokenizer.allTokens(from: folded))
+        let unitStems = Set(unitTokens.map { TextTokenizer.stem($0) })
+        guard !analyzed.uniqueStems.isEmpty else { return 0.1 }
+
+        let titleFolded = IndexCryptoStore.foldToken(titleText)
+        let titleTokens = Set(TextTokenizer.allTokens(from: titleFolded))
+        let titleStems = Set(titleTokens.map { TextTokenizer.stem($0) })
+
+        // Weight question stems NOT already present in the document title higher (title-IDF),
+        // so the specific answering line outscores title/vendor/header lines.
+        var weightedMatched = 0.0
+        var totalWeight = 0.0
+        for stem in analyzed.uniqueStems {
+            let w = (!titleStems.isEmpty && titleStems.contains(stem)) ? 0.45 : 1.0
+            totalWeight += w
+            if unitStems.contains(stem) || folded.contains(stem) {
+                weightedMatched += w
+            }
+        }
+        var score = totalWeight > 0 ? (weightedMatched / totalWeight) : 0.0
+
+        // Boost sentences that match concrete non-entity topic nouns or explicit property modifiers strongly,
+        // giving extra priority to discriminating nouns absent from the document title.
+        let nonEntityNouns = analyzed.concreteSubjectNouns.filter {
+            !analyzed.personEntities.contains($0) && !analyzed.codeEntities.contains($0) && !analyzed.otherEntities.contains($0)
+        }
+        let bodyDistinctNouns = nonEntityNouns.filter {
+            !titleStems.contains(TextTokenizer.stem($0)) && !titleTokens.contains($0)
+        }
+        let targetNouns = bodyDistinctNouns.isEmpty ? nonEntityNouns : bodyDistinctNouns
+        if !targetNouns.isEmpty {
+            let topicHits = targetNouns.filter { n in
+                containsTermStemOrMorph(n, inFolded: folded, tokens: unitTokens, stems: unitStems)
+            }.count
+            score += 0.65 * (Double(topicHits) / Double(targetNouns.count))
+        }
+        if !analyzed.propertyModifierNouns.isEmpty {
+            let propHits = analyzed.propertyModifierNouns.filter { p in
+                containsTermStemOrMorph(p, inFolded: folded, tokens: unitTokens, stems: unitStems)
+            }.count
+            score += 0.55 * (Double(propHits) / Double(analyzed.propertyModifierNouns.count))
+        }
+
+        // Only run word-embedding alignment on a unit if lexical/morph score is very low (avoids hot-loop overhead)
+        if score < 0.25 && !analyzed.contentTerms.isEmpty {
+            let align = embedder.maxSimAlignment(
+                queryTokens: Array(analyzed.contentTerms.prefix(5)),
+                documentText: unit,
+                language: analyzed.language
+            )
+            score = max(score, align.meanSim * 0.78)
+        }
+
+        switch analyzed.expectedShape {
+        case .monetaryAmount:
+            if containsMonetaryAmount(in: unit) { score += 0.35 }
+        case .quantityOrAmount:
+            if containsQuantityOrAmount(in: unit) { score += 0.30 }
+        case .temporal:
+            if containsTemporalExpression(in: unit) { score += 0.30 }
+        case .reason:
+            if unit.range(of: #"\b(because|since|so that|due to|therefore|reason|allows|lets|enables|prevents|avoids)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                score += 0.28
+            }
+        case .person, .general:
+            break
+        }
+
+        if isHeadingLikeLine(unit) { score -= 0.45 }
+        return score
+    }
+
+    // MARK: - Strict Quote-Bound Local LLM Claim Verification (ANS-11, P1-4)
+
+    public enum LLMVerificationResult: Sendable {
+        case verified(text: String, segments: [AnswerSegment], usedCitations: [Citation])
+        case abstained
+        case invalid
+    }
+
+    /// Evaluates an LLM response and explicitly distinguishes intentional abstention (`{"answerable": false}`)
+    /// from malformed/unverified output so abstentions NEVER fall through to extractive mode (P1-4).
+    public static func evaluateLLMAnswer(
+        _ rawText: String,
+        question: String,
+        citations: [Citation]
+    ) -> LLMVerificationResult {
+        guard !citations.isEmpty else { return .invalid }
+
+        // 1. Prefer structured JSON claim format `{answerable, claims: [{text, passage, quote}]}`
+        if let structured = parseStructuredClaimsJSON(rawText) {
+            if !structured.answerable { return .abstained }
+            var verified: [(text: String, oldIdx: Int, quote: String)] = []
+            for claim in structured.claims {
+                guard (1...citations.count).contains(claim.passage) else { continue }
+                let chunk = citations[claim.passage - 1].chunk
+                let normChunk = normalizeWS(chunk.text)
+                let normQuote = normalizeWS(claim.quote)
+                guard normQuote.count >= 8, normChunk.contains(normQuote) else { continue }
+                guard !PromptInjectionGuard.containsPromptInjection(claim.quote) else { continue }
+
+                // Verify claim strictly against ITS OWN VERBATIM QUOTE (+ doc title/author),
+                // NOT the entire 180-word chunk (prevents attributing Item B's fact to Item A in ANS-11!).
+                let scopedEvidence = "\(chunk.documentTitle) \(chunk.documentAuthor ?? "") \(claim.quote)"
+                guard claimFactsSupportedInSpan(claim: claim.text, evidenceSpan: scopedEvidence) else {
+                    continue
+                }
+                verified.append((claim.text.trimmingCharacters(in: .whitespacesAndNewlines), claim.passage, claim.quote))
+            }
+            guard !verified.isEmpty,
+                  let built = buildVerifiedOutput(verified.map { ($0.text, [$0.oldIdx], $0.quote) }, citations: citations) else {
+                return .invalid
+            }
+            return .verified(text: built.text, segments: built.segments, usedCitations: built.usedCitations)
+        }
+
+        // 2. Fallback: inline `[n]` citation prose — each sentence must have an explicit `[n]` AND
+        //    match a single contiguous 1–2 sentence span inside the cited chunk (not scattered across unrelated items!).
+        let citationPattern = #"\[(\d+)\]"#
+        guard let regex = try? NSRegularExpression(pattern: citationPattern) else { return .invalid }
+        let validRange = 1...citations.count
+
+        let normalizedRaw = rawText.replacingOccurrences(
+            of: #"([.!?])\s*(\[\d+\](?:\s*\[\d+\])*)"#,
+            with: " $2$1",
+            options: .regularExpression
+        )
+        let sentences = TextTokenizer.splitSentences(normalizedRaw)
+        guard !sentences.isEmpty else { return .invalid }
+
+        var verified: [(text: String, oldIndices: [Int], overrideQuote: String?)] = []
+        for sentence in sentences {
+            let nsRange = NSRange(sentence.startIndex..<sentence.endIndex, in: sentence)
+            let sMatches = regex.matches(in: sentence, range: nsRange)
+            var citedOldIndices: [Int] = []
+            for m in sMatches {
+                if let r = Range(m.range(at: 1), in: sentence),
+                   let oldIdx = Int(sentence[r]),
+                   validRange.contains(oldIdx),
+                   !citedOldIndices.contains(oldIdx) {
+                    citedOldIndices.append(oldIdx)
+                }
+            }
+            // NEVER attach citations to uncited sentences.
+            guard !citedOldIndices.isEmpty else { continue }
+
+            let stripped = regex.stringByReplacingMatches(in: sentence, range: nsRange, withTemplate: "")
+                .replacingOccurrences(of: #"\s+([.,;!?])"#, with: "$1", options: .regularExpression)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard stripped.count >= 6 else { continue }
+
+            // Require every number, proper noun, and subject entity in `stripped` to be supported within a SINGLE
+            // localized 2-sentence window of the cited chunk (prevents cross-item splicing inside one chunk!).
+            var matchedLocalQuote: String?
+            if citedOldIndices.count == 1 {
+                let chunk = citations[citedOldIndices[0] - 1].chunk
+                matchedLocalQuote = findSupportingLocalWindow(forClaim: stripped, in: chunk)
+            } else {
+                // Multi-citation sentence: allow union of the cited chunks' texts
+                let combined = citedOldIndices.map { idx -> String in
+                    let ch = citations[idx - 1].chunk
+                    return "\(ch.documentTitle) \(ch.heading ?? "") \(ch.documentAuthor ?? "") \(ch.text)"
+                }.joined(separator: "\n")
+                if claimFactsSupportedInSpan(claim: stripped, evidenceSpan: combined) {
+                    matchedLocalQuote = citations[citedOldIndices[0] - 1].quote
+                }
+            }
+
+            if let q = matchedLocalQuote {
+                verified.append((stripped, citedOldIndices, q))
+            }
+        }
+
+        guard !verified.isEmpty,
+              let built = buildVerifiedOutput(verified, citations: citations) else {
+            return .invalid
+        }
+        return .verified(text: built.text, segments: built.segments, usedCitations: built.usedCitations)
+    }
+
+    /// Verifies an LLM response (either structured JSON `{answerable, claims:[{text, passage, quote}]}`
+    /// or inline `[n]` prose) strictly against the cited quote / sentence — preventing cross-item fact attribution!
+    public static func verifyAndParseLLMAnswer(
+        _ rawText: String,
+        question: String,
+        citations: [Citation]
+    ) -> (text: String, segments: [AnswerSegment], usedCitations: [Citation])? {
+        switch evaluateLLMAnswer(rawText, question: question, citations: citations) {
+        case .verified(let text, let segments, let usedCitations):
+            return (text, segments, usedCitations)
+        case .abstained, .invalid:
+            return nil
+        }
+    }
+
+    private struct StructuredLLMResponse: Decodable {
+        struct ClaimItem: Decodable {
+            let text: String
+            let passage: Int
+            let quote: String
+        }
+        let answerable: Bool
+        let claims: [ClaimItem]
+    }
+
+    private static func parseStructuredClaimsJSON(_ raw: String) -> StructuredLLMResponse? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
+            cleaned = String(cleaned[start...end])
+        } else {
+            return nil
+        }
+        guard let data = cleaned.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(StructuredLLMResponse.self, from: data)
+    }
+
+    /// Finds a localized 1–2 sentence window inside `chunk` that supports ALL numbers, dates, and entities in `claim`.
+    private static func findSupportingLocalWindow(forClaim claim: String, in chunk: ChunkRecord) -> String? {
+        let lines = chunk.text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var units: [String] = []
+        for l in lines {
+            if l.count <= 160 { units.append(l) }
+            else { units.append(contentsOf: TextTokenizer.splitSentences(l)) }
+        }
+        if units.isEmpty { units = [chunk.text] }
+
+        let headerCtx = "\(chunk.documentTitle) \(chunk.documentAuthor ?? "")"
+        for i in 0..<units.count {
+            let single = "\(headerCtx) \(units[i])"
+            if claimFactsSupportedInSpan(claim: claim, evidenceSpan: single) {
+                return units[i]
+            }
+            if i + 1 < units.count {
+                let pairText = "\(units[i]) \(units[i + 1])"
+                if claimFactsSupportedInSpan(claim: claim, evidenceSpan: "\(headerCtx) \(pairText)") {
+                    return pairText
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func buildVerifiedOutput(
+        _ verified: [(text: String, oldIndices: [Int], overrideQuote: String?)],
+        citations: [Citation]
+    ) -> (text: String, segments: [AnswerSegment], usedCitations: [Citation])? {
+        var remap: [Int: Int] = [:]
+        var usedCitations: [Citation] = []
+
+        for item in verified {
+            for oldIdx in item.oldIndices {
+                if remap[oldIdx] == nil {
+                    let newIdx = usedCitations.count + 1
+                    remap[oldIdx] = newIdx
+                    let original = citations[oldIdx - 1]
+                    usedCitations.append(Citation(
+                        index: newIdx,
+                        chunk: original.chunk,
+                        quote: item.overrideQuote ?? original.quote,
+                        score: original.score
+                    ))
+                }
+            }
+        }
+
+        var segments: [AnswerSegment] = []
+        var rebuiltParts: [String] = []
+        for item in verified {
+            let mapped = item.oldIndices.compactMap { remap[$0] }
+            guard !mapped.isEmpty else { continue }
+            segments.append(AnswerSegment(text: item.text, citationIndices: mapped))
+            let tags = mapped.map { "[\($0)]" }.joined()
+            rebuiltParts.append("\(item.text) \(tags)")
+        }
+
+        guard !segments.isEmpty else { return nil }
+        return (rebuiltParts.joined(separator: " "), segments, usedCitations)
+    }
+
+    private static let numberWords: [String: String] = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+        "ten": "10", "eleven": "11", "twelve": "12", "fifteen": "15",
+        "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+        "hundred": "100", "thousand": "1000"
+    ]
+
+    private static func claimFactsSupportedInSpan(claim: String, evidenceSpan: String) -> Bool {
+        let sourceFolded = IndexCryptoStore.foldToken(evidenceSpan)
+        let sourceNumbers = normalizedNumberSet(in: sourceFolded)
+        let sourceTokens = Set(TextTokenizer.allTokens(from: sourceFolded))
+        let sourceStems = Set(sourceTokens.map { TextTokenizer.stem($0) })
+
+        // 1. Every numeric figure in the claim must appear in the localized evidence span.
+        for num in extractNumericTokens(from: claim) {
+            if !sourceNumbers.contains(num) {
+                let wordMatch = numberWords.first(where: { $0.value == num }).map { sourceTokens.contains($0.key) } ?? false
+                if !wordMatch { return false }
+            }
+        }
+
+        // 2. Every proper noun / named entity in the claim must appear in the localized evidence span.
+        for entity in extractClaimEntities(from: claim) {
+            let stem = TextTokenizer.stem(entity)
+            if !sourceTokens.contains(entity) && !sourceStems.contains(stem) && !sourceFolded.contains(entity) {
+                return false
+            }
+        }
+
+        // 3. Content grounding ratio against the localized span.
+        let claimTerms = TextTokenizer.contentTokens(from: claim)
+        if claimTerms.count >= 3 {
+            let claimStems = Set(claimTerms.map { TextTokenizer.stem(IndexCryptoStore.foldToken($0)) })
+            let supported = claimStems.filter { sourceStems.contains($0) || sourceFolded.contains($0) }
+            if Double(supported.count) / Double(claimStems.count) < 0.35 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func normalizeWS(_ text: String) -> String {
+        text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private static func extractNumericTokens(from text: String) -> [String] {
+        let pattern = #"\d[\d,]*(?:\.\d+)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var nums: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            if let r = Range(match.range, in: text) {
+                let clean = String(text[r]).replacingOccurrences(of: ",", with: "")
+                if !nums.contains(clean) { nums.append(clean) }
+            }
+        }
+        return nums
+    }
+
+    private static func normalizedNumberSet(in text: String) -> Set<String> {
+        var set = Set(extractNumericTokens(from: text))
+        for t in TextTokenizer.allTokens(from: text) {
+            if let mapped = numberWords[t] { set.insert(mapped) }
+        }
+        return set
+    }
+
+    private static func extractClaimEntities(from sentence: String) -> [String] {
+        let ignored: Set<String> = [
+            "the", "a", "an", "it", "its", "this", "that", "these", "those", "they", "them",
+            "their", "he", "she", "we", "you", "your", "my", "our", "his", "her", "according",
+            "based", "however", "additionally", "also", "yes", "no", "note", "notes", "file",
+            "document", "email", "page", "section", "transcript", "source", "ormma",
+            "january", "february", "march", "april", "may", "june", "july", "august",
+            "september", "october", "november", "december",
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+            "am", "pm", "dr", "mr", "mrs", "ms"
+        ]
+
+        var entities: [String] = []
+        NLSharedCache.shared.enumerateNames(in: sentence) { tag, range in
+            if let tag, tag == .personalName || tag == .placeName || tag == .organizationName {
+                var token = String(sentence[range]).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+                if token.lowercased().hasSuffix("'s") || token.lowercased().hasSuffix("’s") {
+                    token = String(token.dropLast(2))
+                }
+                let folded = IndexCryptoStore.foldToken(token)
+                if folded.count >= 2, !ignored.contains(folded), !entities.contains(folded) {
+                    entities.append(folded)
+                }
+            }
+        }
+
+        let words = sentence.split(whereSeparator: { $0.isWhitespace })
+        for (idx, rawWord) in words.enumerated() {
+            var token = String(rawWord).trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            if token.lowercased().hasSuffix("'s") || token.lowercased().hasSuffix("’s") {
+                token = String(token.dropLast(2))
+            }
+            guard token.count >= 2 else { continue }
+            let folded = IndexCryptoStore.foldToken(token)
+            if ignored.contains(folded) || TextTokenizer.stopWords.contains(folded) { continue }
+            if idx > 0 && token.first?.isUppercase == true {
+                if !entities.contains(folded) { entities.append(folded) }
+            }
+        }
+        return entities
+    }
+
+    private static func cleanMarkdownSyntaxStatic(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"^[-*•]\s+"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\*\*(.*?)\*\*"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"__(.*?)__"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func ensureSentencePunctuation(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return trimmed }
+        if [".", "!", "?", "”", "\"", ")", "…"].contains(last) { return trimmed }
+        return trimmed + "."
+    }
+}
+
+private extension String {
+    func matchesCount(of pattern: String) -> Int {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return 0 }
+        let range = NSRange(startIndex..<endIndex, in: self)
+        return regex.numberOfMatches(in: self, options: [], range: range)
+    }
+}

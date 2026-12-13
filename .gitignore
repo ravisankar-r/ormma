@@ -1,0 +1,28 @@
+# Build & Release Outputs
+.build/
+.swiftpm/
+dist/
+*.dmg
+*.zip
+*.icns
+
+# macOS & Editor Metadata
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+*.xcuserdata/
+*.xcworkspace/
+
+# Python / ML Export Scratch
+__pycache__/
+*.pyc
+.venv/
+
+# Large Regenerated Neural Model Binaries (exceed GitHub 100 MB limit;
+# reproduce via `scripts/export-coreml-models.py` — `Models/manifest.json` stays tracked)
+Models/*.mlmodelc/
+Models/*.emb4
+Models/spm_vocab.tsv
+Models/vocab.txt

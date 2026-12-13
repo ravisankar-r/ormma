@@ -1,0 +1,38 @@
+{
+  "architecture": "xlmr_split_emb4_fp16",
+  "vocab": "spm_vocab.tsv",
+  "vocab_size": 250002,
+  "vocab_size_mb": 5.32,
+  "bi_encoder": {
+    "source": "intfloat/multilingual-e5-small",
+    "file": "OrmmaBiEncoder.mlmodelc",
+    "embeddings_file": "OrmmaBiEncoder.emb4",
+    "dimension": 384,
+    "multilingual": true,
+    "query_prefix": "query: ",
+    "passage_prefix": "passage: ",
+    "enumerated_lengths": [
+      32,
+      64,
+      128,
+      256
+    ],
+    "model_size_mb": 41.13,
+    "embeddings_size_mb": 51.51
+  },
+  "cross_encoder": {
+    "source": "BAAI/bge-reranker-base",
+    "file": "OrmmaCrossEncoder.mlmodelc",
+    "embeddings_file": "OrmmaCrossEncoder.emb4",
+    "multilingual": false,
+    "uses_token_type_ids": false,
+    "enumerated_lengths": [
+      64,
+      128,
+      224
+    ],
+    "model_size_mb": 164.25,
+    "embeddings_size_mb": 103.0
+  },
+  "total_size_mb": 365.21
+}
