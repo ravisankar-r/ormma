@@ -51,8 +51,13 @@ struct AnswerCanvasView: View {
                         .multilineTextAlignment(.center)
                 }
 
-                composerField(placeholder: "Ask a question across your notes, PDFs, emails, and transcripts…")
-                    .frame(maxWidth: 660)
+                VStack(spacing: 8) {
+                    if !state.focusedDocuments.isEmpty {
+                        focusedDocumentsBar
+                    }
+                    composerField(placeholder: "Ask a question across your notes, PDFs, emails, and transcripts…")
+                }
+                .frame(maxWidth: 660)
 
                 if state.stats.documentCount == 0 {
                     onboardingCard
@@ -194,7 +199,11 @@ struct AnswerCanvasView: View {
                         HStack(spacing: 10) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text(state.llmConfig.enabled ? "Searching local files and checking local model response…" : "Searching local files…")
+                            Text(
+                                !state.preliminaryHits.isEmpty
+                                    ? "Verifying \(state.preliminaryHits.count) matching sources…"
+                                    : (state.llmConfig.enabled ? "Searching local files and checking local model response…" : "Searching local files…")
+                            )
                                 .font(.callout)
                                 .foregroundStyle(OrmmaTheme.inkSecondary)
                             Spacer()
@@ -203,6 +212,30 @@ struct AnswerCanvasView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                        }
+
+                        if !state.preliminaryHits.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(state.preliminaryHits) { hit in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: hit.documentKind.symbolName)
+                                            .font(.caption)
+                                            .foregroundStyle(OrmmaTheme.accent)
+                                        Text(hit.documentTitle)
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                                            .lineLimit(1)
+                                        Text(hit.locator)
+                                            .font(OrmmaTheme.metaLabelFont)
+                                            .foregroundStyle(OrmmaTheme.inkTertiary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(OrmmaTheme.subtleSurface.opacity(0.8)))
+                                }
+                            }
                         }
 
                         if !state.streamingPreview.isEmpty {
@@ -307,14 +340,46 @@ struct AnswerCanvasView: View {
     }
 
     private var bottomComposerBar: some View {
-        HStack {
-            composerField(placeholder: "Ask another question…")
+        VStack(spacing: 8) {
+            if !state.focusedDocuments.isEmpty {
+                focusedDocumentsBar
+                    .frame(maxWidth: contentMaxWidth - 72, alignment: .leading)
+            }
+            composerField(placeholder: state.focusedDocuments.isEmpty ? "Ask another question…" : "Ask about \(state.activeScopeLabel)…")
                 .frame(maxWidth: contentMaxWidth - 72)
         }
         .padding(.horizontal, 36)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity)
         .background(OrmmaTheme.canvasBackground)
+    }
+
+    private var focusedDocumentsBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(OrmmaTheme.accent)
+            Text("Focused on \(state.activeScopeLabel)")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(OrmmaTheme.inkPrimary)
+                .lineLimit(1)
+            Button {
+                state.clearDocumentFocus()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(OrmmaTheme.inkTertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Clear file focus and search all folders")
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(OrmmaTheme.accentSoft.opacity(0.65))
+        )
     }
 
     @ViewBuilder
@@ -589,8 +654,8 @@ struct AnswerCanvasView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(OrmmaTheme.inkTertiary)
                 Spacer()
-                let maxShortcut = min(4, answer.citations.count)
-                Text(maxShortcut <= 1 ? "Press ⌘1 to inspect" : "Press ⌘1–⌘\(maxShortcut) to inspect")
+                let maxShortcut = min(5, answer.citations.count)
+                Text(maxShortcut <= 1 ? "Press ⌘1 to inspect" : "Press ⌘1–⌘\(maxShortcut) or ⌘↑/⌘↓ to inspect")
                     .font(.caption)
                     .foregroundStyle(OrmmaTheme.inkTertiary)
             }
@@ -649,10 +714,11 @@ struct AnswerCanvasView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    if state.selectedFolderId != nil || state.selectedKind != nil {
+                    if state.selectedFolderId != nil || state.selectedKind != nil || !state.focusedDocuments.isEmpty {
                         Button("Clear Filters & Retry") {
                             state.selectedFolderId = nil
                             state.selectedKind = nil
+                            state.clearDocumentFocus()
                             Task { await state.ask(answer.question) }
                         }
                         .buttonStyle(.borderedProminent)

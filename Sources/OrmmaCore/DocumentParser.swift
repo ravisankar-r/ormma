@@ -495,9 +495,11 @@ public enum DocumentParser {
         var pageCount = 0
         var objcError: NSString?
 
+        var isLockedPDF = false
         let openOK = OrmmaObjCTry({
             guard let doc = PDFDocument(url: url) else { return }
             pdfDoc = doc
+            isLockedPDF = doc.isLocked
             pageCount = doc.pageCount
             if let attrs = doc.documentAttributes {
                 attrTitle = (attrs[PDFDocumentAttribute.titleAttribute] as? String)?
@@ -509,6 +511,9 @@ public enum DocumentParser {
 
         if !openOK {
             return .skipped(status: .failed, reason: "Malformed PDF caught safely (\(objcError ?? "Obj-C exception"))")
+        }
+        if isLockedPDF {
+            return .skipped(status: .skippedEncrypted, reason: "Password-protected PDF (unlock to index)")
         }
         guard let pdf = pdfDoc, pageCount > 0 else {
             return .skipped(status: .skippedEmpty, reason: "PDF could not be opened or has no pages")
@@ -1126,25 +1131,31 @@ public enum DocumentParser {
 
         var chunks: [ParsedChunkInput] = []
         chunks.reserveCapacity(env.chunks.count)
-        for ch in env.chunks {
-            if Task.isCancelled {
-                return .skipped(status: .failed, reason: "Cancelled")
-            }
-            let vec: [Float] = computeEmbeddings
-                ? embedder.embed(contextualEmbedInput(
+        let vectors: [[Float]]
+        if computeEmbeddings && !env.chunks.isEmpty {
+            let embedInputs = env.chunks.map { ch in
+                contextualEmbedInput(
                     title: env.title,
                     kind: kind,
                     heading: ch.heading,
                     author: env.author,
                     extraMeta: env.sourceURL.map { "Source: \($0)" },
                     text: ch.text
-                ))
-                : []
+                )
+            }
+            vectors = embedder.embedBatch(embedInputs)
+        } else {
+            vectors = Array(repeating: [], count: env.chunks.count)
+        }
+        for (idx, ch) in env.chunks.enumerated() {
+            if Task.isCancelled {
+                return .skipped(status: .failed, reason: "Cancelled")
+            }
             chunks.append(ParsedChunkInput(
                 chunkIndex: ch.chunkIndex, text: ch.text, locator: ch.locator,
                 pageNumber: ch.pageNumber, lineStart: ch.lineStart, lineEnd: ch.lineEnd,
                 charOffset: ch.charOffset, charLength: ch.charLength, heading: ch.heading,
-                embedding: vec
+                embedding: idx < vectors.count ? vectors[idx] : []
             ))
         }
         let doc = ParsedDocumentInput(
@@ -1541,7 +1552,13 @@ public enum DocumentParser {
     ) -> ParseOutcome {
         // Guard against .docx decompression bombs (e.g., 373 KB zip inflating to 100 MB XML / 3.2 GB RAM).
         if ext == "docx" {
+            if isEncryptedOfficeContainer(data: rawData) {
+                return .skipped(status: .skippedEncrypted, reason: "Password-protected Word document")
+            }
             if let bombReason = inspectZipArchiveForBomb(data: rawData) {
+                if bombReason.hasPrefix("Password-protected") {
+                    return .skipped(status: .skippedEncrypted, reason: bombReason)
+                }
                 return .skipped(status: .skippedTooLarge, reason: bombReason)
             }
             // Direct XML parsing preserves exact Word headings (Heading1/2/3), Markdown-formatted tables, and footnotes!
@@ -1671,9 +1688,20 @@ public enum DocumentParser {
         return .parsed(ParsedFileResult(document: doc, chunks: chunks, wasTruncated: wasTruncated))
     }
 
+    /// Detects OLE2 Compound File Binary Format (`D0 CF 11 E0 A1 B1 1A E1`) used by Microsoft Office
+    /// to wrap password-encrypted `.docx`, `.xlsx`, and `.pptx` files (`EncryptedPackage`).
+    public static func isEncryptedOfficeContainer(data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        let oleMagic: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+        return Array(data.prefix(8)) == oleMagic
+    }
+
     /// Inspects ZIP central directory in O(entries) with zero decompression
-    /// to reject decompression bombs and malformed ZIPs before handing a `.docx` to AppKit's importer (S-3, P2-5).
+    /// to reject decompression bombs, encrypted ZIPs, and malformed ZIPs before handing a `.docx` to AppKit's importer (S-3, P2-5, P1-11).
     public static func inspectZipArchiveForBomb(data: Data) -> String? {
+        if isEncryptedOfficeContainer(data: data) {
+            return "Password-protected Office document"
+        }
         let bytes = Array(data)
         guard bytes.count >= 22, bytes[0] == 0x50, bytes[1] == 0x4B else {
             return "Invalid or truncated DOCX/ZIP archive"
@@ -1721,6 +1749,10 @@ public enum DocumentParser {
             guard bytes[cursor] == 0x50, bytes[cursor + 1] == 0x4B,
                   bytes[cursor + 2] == 0x01, bytes[cursor + 3] == 0x02 else {
                 return "Corrupt ZIP central directory entry"
+            }
+            let flags = readUInt16LE(cursor + 8)
+            if (flags & 0x0001) != 0 {
+                return "Password-protected archive"
             }
             let compSize = UInt64(readUInt32LE(cursor + 20))
             let uncompSize = UInt64(readUInt32LE(cursor + 24))
@@ -2836,7 +2868,13 @@ public enum DocumentParser {
     ) -> ParseOutcome {
         var sheets: [(name: String, rows: [[String]])] = []
         if ext == "xlsx" {
+            if isEncryptedOfficeContainer(data: rawData) {
+                return .skipped(status: .skippedEncrypted, reason: "Password-protected Excel workbook")
+            }
             if let bombReason = inspectZipArchiveForBomb(data: rawData) {
+                if bombReason.hasPrefix("Password-protected") {
+                    return .skipped(status: .skippedEncrypted, reason: bombReason)
+                }
                 return .skipped(status: .skippedTooLarge, reason: bombReason)
             }
             guard let parsed = StructuredFormatParsers.parseXLSX(data: rawData) else {
@@ -2927,7 +2965,13 @@ public enum DocumentParser {
         fileSize: Int64,
         embed: (String) -> [Float]
     ) -> ParseOutcome {
+        if isEncryptedOfficeContainer(data: rawData) {
+            return .skipped(status: .skippedEncrypted, reason: "Password-protected PowerPoint presentation")
+        }
         if let bombReason = inspectZipArchiveForBomb(data: rawData) {
+            if bombReason.hasPrefix("Password-protected") {
+                return .skipped(status: .skippedEncrypted, reason: bombReason)
+            }
             return .skipped(status: .skippedTooLarge, reason: bombReason)
         }
         guard let slides = StructuredFormatParsers.parsePPTX(data: rawData) else {
@@ -3013,7 +3057,13 @@ public enum DocumentParser {
         fileSize: Int64,
         embed: (String) -> [Float]
     ) -> ParseOutcome {
+        if isEncryptedOfficeContainer(data: rawData) {
+            return .skipped(status: .skippedEncrypted, reason: "Password-protected PowerPoint presentation")
+        }
         if let bombReason = inspectZipArchiveForBomb(data: rawData) {
+            if bombReason.hasPrefix("Password-protected") {
+                return .skipped(status: .skippedEncrypted, reason: bombReason)
+            }
             return .skipped(status: .skippedTooLarge, reason: bombReason)
         }
         guard let epub = StructuredFormatParsers.parseEPUB(data: rawData) else {

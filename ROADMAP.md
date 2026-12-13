@@ -34,14 +34,14 @@
 
 ## P1 — v1.1 Sprint: Speed & Daily Habit
 
-| # | Feature / Improvement | Area | Impact | Effort | Key Files / Notes |
-|---|---|---|---|---|---|
-| 6 | **Batched CoreML inference (`batch = 4` / `8`)** | Speed | Very High | Medium | `scripts/export-coreml-models.py`, `NeuralModels.swift`, `Indexer.swift` — export batched shapes / use `predictions(fromBatch:)` to cut rerank latency 2–3× and boost indexing throughput 3–5× (especially on Apple Silicon ANE). |
-| 7 | **Global Quick-Ask floating panel (`⌘⇧Space`) + Menu Bar icon** | Feature / UX | Very High | Medium | New `QuickAskPanel.swift`, `OrmmaApp.swift` — Spotlight/Raycast-style floating ask bar from any app; cited answers in place, `⌘O` opens cited file, `Esc` dismisses. |
-| 8 | **Progressive two-stage search UI + early-exit reranking** | Speed / UX | High | Medium | `AnswerEngine.swift`, `AnswerCanvasView.swift`, `AppState.swift` — show instant `< 100 ms` hybrid retrieval matches while cross-encoder verifies; short-circuit reranking when top hit is already overwhelmingly grounded (`logit >= +4.0`). |
-| 9 | **Drag-and-drop folders & single files** | UX | High | Small | `ContentView.swift`, `SidebarView.swift` — drop folders onto the sidebar to add & index, or drop a single PDF/spreadsheet onto the canvas to ask questions scoped to that file. |
-| 10 | **Keyboard-first power-user navigation & Copy with Citations** | UX | High | Small | `AnswerCanvasView.swift`, `ContentView.swift` — `⌘1`–`⌘5` to open citations `[1]`–`[5]`, `↑`/`↓` to step citations, `⌘↵` to open cited file, `⌘K` to switch scope, plus **Copy Answer with Citations** (Markdown footnote format for Obsidian/Notion/Slack). |
-| 11 | **Clear password-protected file detection** | Reliability / UX | Medium | Small | `DocumentParser.swift`, `LibraryFilesView.swift` — detect locked PDFs (`pdfDoc.isLocked`) and encrypted OOXML (`EncryptedPackage`) and display a clear *"Password-protected"* status instead of generic failure. |
+| # | Feature / Improvement | Status | Area | Impact | Effort | Key Files / Notes |
+|---|---|---|---|---|---|---|
+| 6 | **Batched CoreML inference (`batch = 4` / `8`)** | Done | Speed | Very High | Medium | `NeuralModels.swift`, `Embedder.swift`, `DocumentParser.swift`, `Indexer.swift` — sequence-length-bucketed `MLArrayBatchProvider` + `predictions(fromBatch:)` for both bi-encoder passage embedding and cross-encoder reranking. |
+| 7 | **Global Quick-Ask floating panel (`⌘⇧Space`) + Menu Bar icon** | Done | Feature / UX | Very High | Medium | `QuickAskPanel.swift`, `OrmmaApp.swift`, `AppState.swift` — zero-permission Carbon `⌘⇧Space` hotkey + Spotlight-style floating NSPanel + `MenuBarExtra` with instant preliminary hits, cited answers, `⌘O` open file, and `"Open in Ormma"`. |
+| 8 | **Progressive two-stage search UI + early-exit reranking** | Done | Speed / UX | High | Medium | `AnswerEngine.swift`, `AnswerCanvasView.swift`, `AppState.swift` — live `onPreliminaryHits` Stage-1 source pills during search + single-subject early-exit cascade when top candidate is overwhelmingly grounded (`logit >= 4.0`, dominant margin). |
+| 9 | **Drag-and-drop folders & single files** | Done | UX | High | Small | `AppState.swift`, `AnswerCanvasView.swift`, `HybridSearch.swift` — drop any supported file to index in <1 s and scope search directly to that file with a dismissible focus bar. |
+| 10 | **Keyboard-first power-user navigation & Copy with Citations** | Done | UX | High | Small | `OrmmaApp.swift`, `AppState.swift`, `AnswerCanvasView.swift` — `⌘1`–`⌘5` citations, `⌘↑`/`⌘↓` citation stepping, `⌘↵` & `⌘O` open cited file, `⌘K` focus search, `⌘⇧C` Copy Answer with Citations. |
+| 11 | **Clear password-protected file detection** | Done | Reliability / UX | Medium | Small | `DocumentParser.swift`, `Models.swift`, `LibraryFilesView.swift` — detects locked PDFs (`pdf.isLocked`), OLE2-encrypted Office files, and encrypted ZIP archives with a dedicated `"Password-protected"` lock badge. |
 
 ---
 

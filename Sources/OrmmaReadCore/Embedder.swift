@@ -118,6 +118,27 @@ public final class OnDeviceEmbedder: @unchecked Sendable {
         if let neural = CoreMLBiEncoder.shared.embedPassage(cleaned) {
             return neural
         }
+        return embedFallback(cleaned)
+    }
+
+    /// Batches multiple passages through CoreML's native batch scheduler (P1-6), falling back per-item if CoreML is unavailable.
+    public func embedBatch(_ texts: [String]) -> [[Float]] {
+        guard !texts.isEmpty else { return [] }
+        if CoreMLBiEncoder.shared.isAvailable {
+            let neuralResults = CoreMLBiEncoder.shared.embedPassages(texts)
+            return texts.enumerated().map { idx, raw in
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { return [] }
+                if idx < neuralResults.count, let vec = neuralResults[idx] {
+                    return vec
+                }
+                return embedFallback(cleaned)
+            }
+        }
+        return texts.map { embed($0) }
+    }
+
+    private func embedFallback(_ cleaned: String) -> [Float] {
 
         lock.lock()
         defer { lock.unlock() }

@@ -84,14 +84,17 @@ final class OrmmaAppState {
     // Filters
     var selectedFolderId: Int64?
     var selectedKind: SourceKind?
+    var focusedDocuments: [(id: Int64, title: String)] = []
 
     // Query & Answer state
     var questionDraft: String = ""
     var pendingQuestion: String?
+    var preliminaryHits: [PreliminarySourceHit] = []
     var streamingPreview: String = ""
     var currentAnswer: AnswerResult?
     var isSearching: Bool = false
     var focusSearchTrigger: Int = 0
+    var quickAskFocusTrigger: Int = 0
 
     // Source Inspector state
     var selectedCitation: Citation?
@@ -452,15 +455,127 @@ final class OrmmaAppState {
     func handleDroppedOrSelectedURLs(_ urls: [URL]) {
         guard databaseFatalError == nil else { return }
 
-        if let licenseFile = urls.first(where: { $0.pathExtension.lowercased() == "ormmalicense" }) {
+        var remaining = urls
+        if let licenseFile = remaining.first(where: { $0.pathExtension.lowercased() == "ormmalicense" }) {
             activateLicenseFromFile(url: licenseFile)
-            let remaining = urls.filter { $0 != licenseFile }
+            remaining.removeAll { $0 == licenseFile }
             if remaining.isEmpty { return }
-            enqueueFolders(remaining)
+        }
+
+        var dirURLs: [URL] = []
+        var fileURLs: [URL] = []
+        let fm = FileManager.default
+        for url in remaining {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if url.pathExtension.lowercased() == "rtfd" {
+                fileURLs.append(url)
+            } else if isDir.boolValue {
+                dirURLs.append(url)
+            } else if SourceKind.supportedExtensions.contains(url.pathExtension.lowercased()) {
+                fileURLs.append(url)
+            }
+        }
+
+        if !dirURLs.isEmpty {
+            enqueueFolders(dirURLs)
+        }
+        if !fileURLs.isEmpty {
+            Task { [weak self] in
+                await self?.indexAndFocusDroppedFiles(fileURLs)
+            }
+        }
+        if dirURLs.isEmpty && fileURLs.isEmpty {
+            showBanner(.info, "Drop a folder, a supported document (PDF, note, spreadsheet, slide, email, image), or a .ormmalicense file.")
+        }
+    }
+
+    /// P1-9: Indexes one or more dropped individual files immediately and focuses the composer on them.
+    func indexAndFocusDroppedFiles(_ fileURLs: [URL]) async {
+        guard let database, let indexer, databaseFatalError == nil else { return }
+        if isIndexing {
+            showBanner(.info, "Indexing is already in progress. Try dropping the file again once it finishes.")
             return
         }
 
-        enqueueFolders(urls)
+        isIndexing = true
+        let task: Task<Void, Never> = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isIndexing = false
+                self.indexProgress = IndexProgress(phase: .idle)
+                self.indexingTask = nil
+            }
+
+            var resolvedDocs: [(id: Int64, title: String)] = []
+            var seenIds = Set<Int64>()
+
+            for fileURL in fileURLs {
+                if Task.isCancelled { break }
+                let standardizedFile = fileURL.standardizedFileURL.path
+                let parentPath = fileURL.deletingLastPathComponent().standardizedFileURL.path
+
+                do {
+                    // Reuse an existing containing folder if present; otherwise register the parent directory
+                    // and index just this dropped file right away so single-file Q&A starts in <1s.
+                    let folder: IndexedFolder
+                    if let existing = self.folders.first(where: {
+                        standardizedFile == $0.path || standardizedFile.hasPrefix($0.path + "/")
+                    }) {
+                        folder = existing
+                    } else {
+                        folder = try await database.addFolder(path: parentPath)
+                    }
+
+                    self.indexProgress = IndexProgress(
+                        phase: .indexing,
+                        processedFiles: resolvedDocs.count,
+                        totalFiles: fileURLs.count,
+                        currentFileName: fileURL.lastPathComponent
+                    )
+
+                    _ = try await indexer.indexChangedPaths(
+                        [standardizedFile],
+                        in: folder,
+                        maxDocumentsLimit: self.licenseState.maxDocumentsLimit
+                    )
+
+                    if let summary = try await database.fetchDocumentSummary(byPath: standardizedFile),
+                       seenIds.insert(summary.id).inserted {
+                        resolvedDocs.append((id: summary.id, title: summary.title))
+                    }
+                } catch {
+                    self.showBanner(.error, "Could not index \(fileURL.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+
+            await self.refreshLibraryMetadata()
+            await self.refreshFileStatuses()
+            self.startWatchingFolders()
+
+            if !resolvedDocs.isEmpty {
+                self.focusedDocuments = resolvedDocs
+                self.selectedFolderId = nil
+                self.selectedKind = nil
+                self.focusSearchTrigger += 1
+                if resolvedDocs.count == 1 {
+                    self.showBanner(.success, "Ready to search \"\(resolvedDocs[0].title)\"")
+                } else {
+                    self.showBanner(.success, "Focused search on \(resolvedDocs.count) dropped files")
+                }
+            }
+        }
+        indexingTask = task
+        await task.value
+    }
+
+    func clearDocumentFocus() {
+        focusedDocuments = []
+    }
+
+    func focusOnDocuments(_ docs: [(id: Int64, title: String)]) {
+        focusedDocuments = docs
+        focusSearchTrigger += 1
     }
 
     private func enqueueFolders(_ urls: [URL]) {
@@ -768,12 +883,20 @@ final class OrmmaAppState {
         activeSearchId = searchId
         questionDraft = ""
         pendingQuestion = query
+        preliminaryHits = []
         streamingPreview = ""
         isSearching = true
 
         let kindFilter = selectedKind
         let folderFilter = selectedFolderId
+        let docIdsFilter: Set<Int64>? = focusedDocuments.isEmpty ? nil : Set(focusedDocuments.map(\.id))
         let activeLLMConfig = llmConfig
+        let prelimHandler: @Sendable ([PreliminarySourceHit]) -> Void = { @Sendable [weak self] hits in
+            _ = Task { @MainActor [weak self] in
+                guard let self, self.activeSearchId == searchId else { return }
+                self.preliminaryHits = hits
+            }
+        }
         let streamHandler: (@Sendable (String) -> Void)? = activeLLMConfig.enabled ? { @Sendable [weak self] partial in
             _ = Task { @MainActor [weak self] in
                 guard let self, self.activeSearchId == searchId else { return }
@@ -787,6 +910,7 @@ final class OrmmaAppState {
                 if self.activeSearchId == searchId {
                     self.isSearching = false
                     self.pendingQuestion = nil
+                    self.preliminaryHits = []
                     self.streamingPreview = ""
                     self.searchTask = nil
                 }
@@ -796,8 +920,10 @@ final class OrmmaAppState {
                     question: query,
                     kindFilter: kindFilter,
                     folderIdFilter: folderFilter,
+                    documentIdsFilter: docIdsFilter,
                     llmConfig: activeLLMConfig,
                     saveToHistory: true,
+                    onPreliminaryHits: prelimHandler,
                     onPartialStream: streamHandler
                 )
                 guard !Task.isCancelled, self.activeSearchId == searchId else { return }
@@ -839,15 +965,33 @@ final class OrmmaAppState {
         if resetScope {
             selectedFolderId = nil
             selectedKind = nil
+            focusedDocuments = []
         }
         currentAnswer = nil
         pendingQuestion = nil
+        preliminaryHits = []
         streamingPreview = ""
         selectedCitation = nil
         passageContext = nil
         isInspectorVisible = false
         questionDraft = ""
         focusSearchTrigger += 1
+    }
+
+    func adoptQuickAskAnswer(_ answer: AnswerResult) {
+        searchTask?.cancel()
+        currentAnswer = answer
+        pendingQuestion = nil
+        preliminaryHits = []
+        streamingPreview = ""
+        if answer.hasGroundedPassages, let first = answer.citations.first {
+            Task { await inspectCitation(first) }
+        } else {
+            selectedCitation = nil
+            passageContext = nil
+            isInspectorVisible = false
+        }
+        Task { await refreshHistoryOnly() }
     }
 
     func restoreHistory(_ entry: HistoryEntry) {
@@ -898,6 +1042,18 @@ final class OrmmaAppState {
     func inspectCitationByNumber(_ number: Int) {
         guard let citation = currentAnswer?.citations.first(where: { $0.index == number }) else { return }
         Task { await inspectCitation(citation) }
+    }
+
+    func stepCitation(delta: Int) {
+        guard let citations = currentAnswer?.citations, !citations.isEmpty else { return }
+        if let current = selectedCitation,
+           let idx = citations.firstIndex(where: { $0.chunk.id == current.chunk.id }) {
+            let nextIdx = (idx + delta + citations.count) % citations.count
+            Task { await inspectCitation(citations[nextIdx]) }
+        } else {
+            let target = delta >= 0 ? citations.first! : citations.last!
+            Task { await inspectCitation(target) }
+        }
     }
 
     func inspectWeakHit(_ hit: SearchHit) async {
@@ -1333,6 +1489,8 @@ final class OrmmaAppState {
         fileStatuses = []
         selectedFolderId = nil
         selectedKind = nil
+        focusedDocuments = []
+        preliminaryHits = []
         currentAnswer = nil
         selectedCitation = nil
         passageContext = nil
@@ -1460,6 +1618,12 @@ final class OrmmaAppState {
     }
 
     var activeScopeLabel: String {
+        if !focusedDocuments.isEmpty {
+            if focusedDocuments.count == 1 {
+                return focusedDocuments[0].title
+            }
+            return "\(focusedDocuments.count) focused files"
+        }
         var parts: [String] = []
         if let folderId = selectedFolderId, let folder = folders.first(where: { $0.id == folderId }) {
             parts.append(folder.displayName)

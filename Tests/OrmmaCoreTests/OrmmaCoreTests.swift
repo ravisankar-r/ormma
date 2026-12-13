@@ -2013,4 +2013,145 @@ final class OrmmaCoreTests: XCTestCase {
         let flattened = xlsxParsed?.flatMap(\.rows).flatMap { $0 }.joined(separator: " ") ?? ""
         XCTAssertFalse(flattened.contains("AAAA"), "XLSX sharedStrings with <!ENTITY must not expand entities")
     }
+
+    // MARK: - P1 Tests (Batched Inference, Encrypted File Detection, Document Scoping & Preliminary Hits)
+
+    func testBatchedCoreMLEmbeddingAndCrossEncoderScoring() throws {
+        let texts = [
+            "Quarterly hardware lease renewal costs $4,200 per year.",
+            "The backup generator requires oil replacement every 12 months.",
+            "Harbor berth #14 electrical hookup is rated for 30 amps."
+        ]
+        let batched = OnDeviceEmbedder.shared.embedBatch(texts)
+        XCTAssertEqual(batched.count, texts.count)
+        for (idx, text) in texts.enumerated() {
+            let single = OnDeviceEmbedder.shared.embed(text)
+            XCTAssertEqual(batched[idx].count, single.count)
+            let dot = zip(batched[idx], single).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
+            XCTAssertGreaterThan(dot, 0.995, "Batched embedding must match single embedding for index \(idx)")
+        }
+
+        if CoreMLCrossEncoder.shared.isAvailable {
+            let scores = CoreMLCrossEncoder.shared.scoreAll(
+                query: "How often does the backup generator need oil replacement?",
+                passages: texts
+            )
+            XCTAssertEqual(scores.count, texts.count)
+            let s0 = try XCTUnwrap(scores[0]?.logit)
+            let s1 = try XCTUnwrap(scores[1]?.logit)
+            let s2 = try XCTUnwrap(scores[2]?.logit)
+            XCTAssertGreaterThan(s1, s0, "Relevant generator passage should outscore unrelated lease passage")
+            XCTAssertGreaterThan(s1, s2, "Relevant generator passage should outscore unrelated berth passage")
+        }
+    }
+
+    func testPasswordProtectedFileDetectionOLE2AndEncryptedZip() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-enc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. OLE2 Encrypted Office package (.docx encrypted with password uses Compound Binary header D0 CF 11 E0 A1 B1 1A E1)
+        let ole2URL = dir.appendingPathComponent("secret.docx")
+        var ole2Data = Data([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+        ole2Data.append(Data(repeating: 0x00, count: 512))
+        try ole2Data.write(to: ole2URL)
+
+        let ole2Outcome = await DocumentParser.parseWithOutcome(url: ole2URL)
+        if case .skipped(let status, let reason) = ole2Outcome {
+            XCTAssertEqual(status, .skippedEncrypted)
+            XCTAssertTrue(reason.lowercased().contains("password"), "Expected clear password-protected reason, got: \(reason)")
+        } else {
+            XCTFail("Expected .skipped(.skippedEncrypted) for OLE2 encrypted DOCX, got \(String(describing: ole2Outcome))")
+        }
+
+        // 2. ZIP-encrypted Office file (general-purpose bit flag 0x0001 set in central directory)
+        var zipData = Self.makeStoredZip(entries: [("xl/workbook.xml", "<workbook/>")])
+        // Patch general purpose bit flag in local file header (offset 6) and central directory (after PK\x01\x02 at offset +8)
+        if zipData.count > 8 {
+            zipData[6] = 0x01
+        }
+        let cdSig = Data([0x50, 0x4B, 0x01, 0x02])
+        if let cdRange = zipData.range(of: cdSig) {
+            let flagOffset = cdRange.lowerBound + 8
+            if flagOffset < zipData.count {
+                zipData[flagOffset] = 0x01
+            }
+        }
+        let encZipURL = dir.appendingPathComponent("locked.xlsx")
+        try zipData.write(to: encZipURL)
+
+        let zipOutcome = await DocumentParser.parseWithOutcome(url: encZipURL)
+        if case .skipped(let status, _) = zipOutcome {
+            XCTAssertEqual(status, .skippedEncrypted)
+        } else {
+            XCTFail("Expected .skipped(.skippedEncrypted) for encrypted ZIP XLSX, got \(String(describing: zipOutcome))")
+        }
+    }
+
+    func testDocumentFocusFilterAndPreliminaryHitsCallback() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-scope-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let alphaURL = dir.appendingPathComponent("alpha-policy.md")
+        try "# Alpha Travel Policy\n\nDaily meal reimbursement limit is $85 per traveler on international trips.\n".write(
+            to: alphaURL, atomically: true, encoding: .utf8
+        )
+        let betaURL = dir.appendingPathComponent("beta-schedule.md")
+        try "# Beta Maintenance Schedule\n\nThe rooftop chiller coolant is flushed every 18 months by Apex HVAC.\n".write(
+            to: betaURL, atomically: true, encoding: .utf8
+        )
+
+        let dbURL = dir.appendingPathComponent("scope.sqlite")
+        let db = try OrmmaDatabase(path: dbURL.path)
+        let folder = try await db.addFolder(path: dir.path)
+        let indexer = LibraryIndexer(database: db)
+        _ = try await indexer.indexFolderWithSummary(folder)
+
+        guard let alphaSummary = try await db.fetchDocumentSummary(byPath: alphaURL.standardizedFileURL.path) else {
+            XCTFail("Expected alpha-policy.md to be indexed")
+            return
+        }
+
+        let engine = AnswerEngine(database: db)
+        let prelimBox = LockedBox<[PreliminarySourceHit]>([])
+
+        let hitResult = try await engine.ask(
+            question: "What is the daily meal reimbursement limit?",
+            documentIdsFilter: [alphaSummary.id],
+            saveToHistory: false,
+            onPreliminaryHits: { hits in
+                prelimBox.set(hits)
+            }
+        )
+        XCTAssertTrue(hitResult.hasGroundedPassages)
+        XCTAssertTrue(hitResult.citations.allSatisfy { $0.chunk.documentId == alphaSummary.id })
+        let receivedPrelim = prelimBox.get()
+        XCTAssertFalse(receivedPrelim.isEmpty, "onPreliminaryHits should fire with fast Stage-1 matches")
+        XCTAssertTrue(receivedPrelim.allSatisfy { $0.documentId == alphaSummary.id })
+
+        // Asking about beta-schedule.md while focused exclusively on alpha-policy.md must not leak beta's passage
+        let scopedMiss = try await engine.ask(
+            question: "How often is the rooftop chiller coolant flushed?",
+            documentIdsFilter: [alphaSummary.id],
+            saveToHistory: false
+        )
+        XCTAssertFalse(scopedMiss.hasGroundedPassages, "Document focus filter must exclude passages from unfocused files")
+    }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ initial: T) { self.value = initial }
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }

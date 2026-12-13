@@ -396,8 +396,10 @@ public struct AnswerEngine: Sendable {
         kindFilter: SourceKind? = nil,
         folderIdFilter: Int64? = nil,
         allowedFolderIds: Set<Int64>? = nil,
+        documentIdsFilter: Set<Int64>? = nil,
         llmConfig: LocalLLMConfig = LocalLLMConfig(),
         saveToHistory: Bool = true,
+        onPreliminaryHits: (@Sendable ([PreliminarySourceHit]) -> Void)? = nil,
         onPartialStream: (@Sendable (String) -> Void)? = nil
     ) async throws -> AnswerResult {
         let start = DispatchTime.now()
@@ -437,12 +439,32 @@ public struct AnswerEngine: Sendable {
             kindFilter: kindFilter,
             folderIdFilter: folderIdFilter,
             allowedFolderIds: allowedFolderIds,
+            documentIdsFilter: documentIdsFilter,
             limit: 18
         )
 
         // Withhold any passage containing prompt-injection directives as a whole (SEC-05/06).
         // Never trim an injection while keeping surrounding attacker-planted text.
         let hits: [SearchHit] = rawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
+
+        // P1-8: Emit instant preliminary source matches (<100 ms) so the UI renders immediate feedback while reranking.
+        if let onPreliminaryHits, !hits.isEmpty {
+            var seenDocs = Set<Int64>()
+            var prelim: [PreliminarySourceHit] = []
+            for h in hits {
+                if seenDocs.insert(h.chunk.documentId).inserted {
+                    prelim.append(PreliminarySourceHit(
+                        documentId: h.chunk.documentId,
+                        documentTitle: h.chunk.documentTitle,
+                        documentPath: h.chunk.documentPath,
+                        documentKind: h.chunk.documentKind,
+                        locator: h.chunk.locator
+                    ))
+                    if prelim.count >= 5 { break }
+                }
+            }
+            if !prelim.isEmpty { onPreliminaryHits(prelim) }
+        }
 
         let analyzed = QuestionAnalyzer.analyze(cleanedQuestion)
         let adjacentByChunkId = (try? await database.fetchAdjacentChunkTexts(for: Array(hits.prefix(12)).map(\.chunk))) ?? [:]
@@ -884,7 +906,31 @@ public struct AnswerEngine: Sendable {
             }
             return "\(ctxHeader)\n\(body)"
         }
-        let ceScores = CoreMLCrossEncoder.shared.scoreAll(query: analyzed.raw, passages: ceInputs)
+        // P1-8: Smart Early-Exit Cascade on single-subject queries:
+        // Score the top 2 candidates first; if candidate #1 is already overwhelmingly grounded (>= +4.0 logit,
+        // clean entity & shape checks, strong body coverage) and clearly dominates #2, skip scoring candidates #3..#6!
+        var ceScores: [CoreMLCrossEncoder.Score?]
+        if !analyzed.isMultiSubject && ceInputs.count >= 4 {
+            let headScores = CoreMLCrossEncoder.shared.scoreAll(query: analyzed.raw, passages: Array(ceInputs.prefix(2)))
+            let p0 = activeCandidates[0]
+            let s0 = headScores[0]?.logit ?? -99.0
+            let s1 = headScores[1]?.logit ?? -99.0
+            let topIsOverwhelming = s0 >= 4.0
+                && !p0.missingNamedOtherEntities
+                && !p0.failsExpectedShape
+                && !p0.isCardOrList
+                && !p0.isTOCOrIntro
+                && p0.bodyStemCoverage >= 0.50
+                && (s0 - s1 >= 2.0 || s1 < 0.5)
+            if topIsOverwhelming {
+                ceScores = headScores + Array(repeating: nil, count: ceInputs.count - 2)
+            } else {
+                let tailScores = CoreMLCrossEncoder.shared.scoreAll(query: analyzed.raw, passages: Array(ceInputs.dropFirst(2)))
+                ceScores = headScores + tailScores
+            }
+        } else {
+            ceScores = CoreMLCrossEncoder.shared.scoreAll(query: analyzed.raw, passages: ceInputs)
+        }
 
         struct ScoredCandidate {
             let pre: PreCheckedCandidate

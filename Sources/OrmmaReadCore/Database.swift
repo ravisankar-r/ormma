@@ -2016,6 +2016,39 @@ public actor OrmmaDatabase {
         return top.count > limit ? Array(top.prefix(limit)) : top
     }
 
+    /// Fetches up to `limit` chunks belonging to specific document IDs (used for single-file drop focus and scoped follow-up threads).
+    public func fetchChunksForDocuments(ids: [Int64], limit: Int = 80) throws -> [ChunkRecord] {
+        guard !ids.isEmpty else { return [] }
+        let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+        let sql = "SELECT id FROM chunks WHERE document_id IN (\(placeholders)) ORDER BY document_id ASC, chunk_index ASC LIMIT ?;"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        for (idx, docId) in ids.enumerated() {
+            sqlite3_bind_int64(stmt, Int32(idx + 1), docId)
+        }
+        sqlite3_bind_int(stmt, Int32(ids.count + 1), Int32(limit))
+        var chunkIds: [Int64] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            chunkIds.append(sqlite3_column_int64(stmt, 0))
+        }
+        guard !chunkIds.isEmpty else { return [] }
+        let map = try fetchChunks(ids: chunkIds)
+        return chunkIds.compactMap { map[$0] }
+    }
+
+    /// Resolves an indexed document's ID, title, and kind from its standardized file path.
+    public func fetchDocumentSummary(byPath path: String) throws -> (id: Int64, title: String, kind: SourceKind)? {
+        let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let stmt = try prepare("SELECT id, title_enc, kind FROM documents WHERE path = ?1 LIMIT 1;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: stdPath)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let id = sqlite3_column_int64(stmt, 0)
+        let title = readBlob(stmt, column: 1).flatMap { crypto.decryptText($0) } ?? URL(fileURLWithPath: stdPath).lastPathComponent
+        let kind = SourceKind(rawValue: readText(stmt, column: 2) ?? "note") ?? .note
+        return (id, title, kind)
+    }
+
     public func fetchChunks(ids: [Int64]) throws -> [Int64: ChunkRecord] {
         guard !ids.isEmpty else { return [:] }
         let placeholders = ids.map { _ in "?" }.joined(separator: ",")
