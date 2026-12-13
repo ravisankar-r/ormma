@@ -281,33 +281,79 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
         return runEmbedding(prefixed, cacheKey: nil)
     }
 
-    public func embedQuery(_ query: String) -> [Float]? {
-        let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-        let prefixed = isMultilingual ? (Self.e5QueryPrefix + cleaned) : (Self.bgeQueryPrefix + cleaned)
-        return runEmbedding(prefixed, cacheKey: cleaned)
-    }
+    /// Batches multiple passages through CoreML's native `predictions(fromBatch:)` scheduler (P1-6),
+    /// grouping by tokenized sequence-length bucket for maximum ANE / multi-core CPU throughput.
+    public func embedPassages(_ texts: [String]) -> [[Float]?] {
+        guard !texts.isEmpty else { return [] }
+        if texts.count == 1 { return [embedPassage(texts[0])] }
 
-    /// Loads the CoreML model + mmap'd embedding table + shared tokenizer and runs one tiny dummy pass
-    /// so the user's first search experiences zero cold-load latency.
-    public func prewarm() {
-        _ = embedQuery("warmup")
-    }
-
-    private func runEmbedding(_ inputText: String, cacheKey: String?) -> [Float]? {
         lock.lock()
         ensureLoadedLocked()
-        if let key = cacheKey, let cached = queryCache[key] {
-            lock.unlock()
-            return cached
-        }
         guard let model, let tokenizer else {
             lock.unlock()
-            return nil
+            return Array(repeating: nil, count: texts.count)
         }
         let embTable = self.embTable
+        let multi = {
+            if case .sentencePiece = tokenizer { return true }
+            return false
+        }()
         lock.unlock()
 
+        var results = [[Float]?](repeating: nil, count: texts.count)
+        var providersByBucket: [Int: [(index: Int, provider: MLFeatureProvider)]] = [:]
+
+        for (idx, raw) in texts.enumerated() {
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let prefixed = multi ? (Self.e5PassagePrefix + cleaned) : cleaned
+            if let (seqLen, provider) = makeEmbeddingFeatureProvider(inputText: prefixed, tokenizer: tokenizer, embTable: embTable) {
+                providersByBucket[seqLen, default: []].append((idx, provider))
+            }
+        }
+
+        let batchSize = 8
+        for (_, items) in providersByBucket {
+            var cursor = 0
+            while cursor < items.count {
+                let end = min(items.count, cursor + batchSize)
+                let slice = Array(items[cursor..<end])
+                cursor = end
+
+                if slice.count == 1 {
+                    if let out = try? model.prediction(from: slice[0].provider),
+                       let vec = extractNormalizedEmbedding(from: out) {
+                        results[slice[0].index] = vec
+                    }
+                    continue
+                }
+
+                let batchProvider = MLArrayBatchProvider(array: slice.map(\.provider))
+                if let batchOut = try? model.predictions(fromBatch: batchProvider) {
+                    for i in 0..<min(slice.count, batchOut.count) {
+                        let feat = batchOut.features(at: i)
+                        if let vec = extractNormalizedEmbedding(from: feat) {
+                            results[slice[i].index] = vec
+                        }
+                    }
+                } else {
+                    for item in slice {
+                        if let out = try? model.prediction(from: item.provider),
+                           let vec = extractNormalizedEmbedding(from: out) {
+                            results[item.index] = vec
+                        }
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    private func makeEmbeddingFeatureProvider(
+        inputText: String,
+        tokenizer: TokenizerBackend,
+        embTable: MappedEmb4Table?
+    ) -> (seqLen: Int, provider: MLFeatureProvider)? {
         let inputIds: [Int32]
         let attentionMask: [Int32]
         let seqLen: Int
@@ -366,14 +412,18 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
             ]
         }
 
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: featureDict),
-              let out = try? model.prediction(from: provider),
-              let embArray = out.featureValue(for: "embedding")?.multiArrayValue else {
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: featureDict) else {
             return nil
         }
+        return (seqLen, provider)
+    }
 
+    private func extractNormalizedEmbedding(from output: MLFeatureProvider) -> [Float]? {
+        guard let embArray = output.featureValue(for: "embedding")?.multiArrayValue,
+              embArray.count == Self.dimension else {
+            return nil
+        }
         let count = embArray.count
-        guard count == Self.dimension else { return nil }
         var vec = [Float](repeating: 0, count: count)
         if embArray.dataType == .float32 {
             let ptr = embArray.dataPointer.assumingMemoryBound(to: Float.self)
@@ -381,8 +431,41 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
         } else {
             for i in 0..<count { vec[i] = embArray[i].floatValue }
         }
+        return OnDeviceEmbedder.normalize(vec)
+    }
 
-        let normVec = OnDeviceEmbedder.normalize(vec)
+    public func embedQuery(_ query: String) -> [Float]? {
+        let cleaned = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let prefixed = isMultilingual ? (Self.e5QueryPrefix + cleaned) : (Self.bgeQueryPrefix + cleaned)
+        return runEmbedding(prefixed, cacheKey: cleaned)
+    }
+
+    /// Loads the CoreML model + mmap'd embedding table + shared tokenizer and runs one tiny dummy pass
+    /// so the user's first search experiences zero cold-load latency.
+    public func prewarm() {
+        _ = embedQuery("warmup")
+    }
+
+    private func runEmbedding(_ inputText: String, cacheKey: String?) -> [Float]? {
+        lock.lock()
+        ensureLoadedLocked()
+        if let key = cacheKey, let cached = queryCache[key] {
+            lock.unlock()
+            return cached
+        }
+        guard let model, let tokenizer else {
+            lock.unlock()
+            return nil
+        }
+        let embTable = self.embTable
+        lock.unlock()
+
+        guard let (_, provider) = makeEmbeddingFeatureProvider(inputText: inputText, tokenizer: tokenizer, embTable: embTable),
+              let out = try? model.prediction(from: provider),
+              let normVec = extractNormalizedEmbedding(from: out) else {
+            return nil
+        }
         if let key = cacheKey {
             lock.lock()
             if queryCache.count > 256 { queryCache.removeAll(keepingCapacity: true) }
@@ -477,22 +560,19 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
         }
     }
 
-    public func score(query: String, passage: String) -> Score? {
-        lock.lock()
-        ensureLoadedLocked()
-        guard let model, let tokenizer else {
-            lock.unlock()
-            return nil
-        }
-        let embTable = self.embTable
-        lock.unlock()
-
+    private func makePairFeatureProvider(
+        query: String,
+        passage: String,
+        tokenizer: TokenizerBackend,
+        embTable: MappedEmb4Table?
+    ) -> (seqLen: Int, provider: MLFeatureProvider)? {
         let featureDict: [String: MLFeatureValue]
+        let seqLen: Int
         switch tokenizer {
         case .sentencePiece(let spm):
             let buckets = embTable != nil ? [64, 128, 224] : [96, 160, 256, 384]
             let encoded = spm.encodePair(query: query, passage: passage, bucketLengths: buckets)
-            let seqLen = encoded.sequenceLength
+            seqLen = encoded.sequenceLength
 
             if let embTable {
                 guard let embedsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen), NSNumber(value: embTable.dim)], dataType: .float32),
@@ -533,7 +613,7 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
 
         case .wordPiece(let wp):
             let encoded = wp.encodePair(query: query, passage: passage, bucketLengths: [96, 160, 256, 384])
-            let seqLen = encoded.sequenceLength
+            seqLen = encoded.sequenceLength
             guard let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
                   let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
                   let typeArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32) else {
@@ -554,13 +634,17 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
             ]
         }
 
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: featureDict),
-              let out = try? model.prediction(from: provider),
-              let logitArray = out.featureValue(for: "logit")?.multiArrayValue,
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: featureDict) else {
+            return nil
+        }
+        return (seqLen, provider)
+    }
+
+    private func extractScore(from output: MLFeatureProvider) -> Score? {
+        guard let logitArray = output.featureValue(for: "logit")?.multiArrayValue,
               logitArray.count >= 1 else {
             return nil
         }
-
         let logit: Double
         if logitArray.dataType == .float32 {
             logit = Double(logitArray.dataPointer.assumingMemoryBound(to: Float.self)[0])
@@ -571,13 +655,67 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
         return Score(logit: logit, probability: prob)
     }
 
-    /// Scores multiple `(query, passage)` pairs sequentially so CoreML's internal BNNS/ANE threadpool
-    /// utilizes all cores cleanly without thread oversubscription.
+    public func score(query: String, passage: String) -> Score? {
+        lock.lock()
+        ensureLoadedLocked()
+        guard let model, let tokenizer else {
+            lock.unlock()
+            return nil
+        }
+        let embTable = self.embTable
+        lock.unlock()
+
+        guard let (_, provider) = makePairFeatureProvider(query: query, passage: passage, tokenizer: tokenizer, embTable: embTable),
+              let out = try? model.prediction(from: provider) else {
+            return nil
+        }
+        return extractScore(from: out)
+    }
+
+    /// Scores multiple `(query, passage)` pairs via CoreML's native `predictions(fromBatch:)` scheduler (P1-6),
+    /// grouped by sequence-length bucket for optimal ANE and multi-core CPU throughput.
     public func scoreAll(query: String, passages: [String]) -> [Score?] {
-        guard !passages.isEmpty, isAvailable else {
+        guard !passages.isEmpty else { return [] }
+        if passages.count == 1 { return [score(query: query, passage: passages[0])] }
+
+        lock.lock()
+        ensureLoadedLocked()
+        guard let model, let tokenizer else {
+            lock.unlock()
             return Array(repeating: nil, count: passages.count)
         }
-        return passages.map { score(query: query, passage: $0) }
+        let embTable = self.embTable
+        lock.unlock()
+
+        var results = [Score?](repeating: nil, count: passages.count)
+        var providersByBucket: [Int: [(index: Int, provider: MLFeatureProvider)]] = [:]
+        for (idx, p) in passages.enumerated() {
+            if let (seqLen, provider) = makePairFeatureProvider(query: query, passage: p, tokenizer: tokenizer, embTable: embTable) {
+                providersByBucket[seqLen, default: []].append((idx, provider))
+            }
+        }
+
+        for (_, items) in providersByBucket {
+            if items.count == 1 {
+                if let out = try? model.prediction(from: items[0].provider) {
+                    results[items[0].index] = extractScore(from: out)
+                }
+                continue
+            }
+            let batchProvider = MLArrayBatchProvider(array: items.map(\.provider))
+            if let batchOut = try? model.predictions(fromBatch: batchProvider) {
+                for i in 0..<min(items.count, batchOut.count) {
+                    results[items[i].index] = extractScore(from: batchOut.features(at: i))
+                }
+            } else {
+                for item in items {
+                    if let out = try? model.prediction(from: item.provider) {
+                        results[item.index] = extractScore(from: out)
+                    }
+                }
+            }
+        }
+        return results
     }
 
     /// Loads the CoreML cross-encoder + mmap'd embedding table + shared tokenizer and warms the L=64 bucket.

@@ -365,6 +365,7 @@ public enum IndexedFileStatusKind: String, Codable, Hashable, Sendable {
     case skippedUnsupported
     case skippedTrialLimit
     case skippedEmpty
+    case skippedEncrypted
     case failed
 
     public var label: String {
@@ -379,8 +380,27 @@ public enum IndexedFileStatusKind: String, Codable, Hashable, Sendable {
         case .skippedUnsupported: return "Skipped (unsupported)"
         case .skippedTrialLimit: return "Skipped (trial limit reached)"
         case .skippedEmpty: return "Skipped (no readable text)"
+        case .skippedEncrypted: return "Password-protected"
         case .failed: return "Failed to read"
         }
+    }
+}
+
+/// Instant preliminary source hit surfaced by hybrid retrieval (<100 ms) while neural cross-encoder verifies (P1-8).
+public struct PreliminarySourceHit: Identifiable, Hashable, Sendable {
+    public var id: Int64 { documentId }
+    public let documentId: Int64
+    public let documentTitle: String
+    public let documentPath: String
+    public let documentKind: SourceKind
+    public let locator: String
+
+    public init(documentId: Int64, documentTitle: String, documentPath: String, documentKind: SourceKind, locator: String) {
+        self.documentId = documentId
+        self.documentTitle = documentTitle
+        self.documentPath = documentPath
+        self.documentKind = documentKind
+        self.locator = locator
     }
 }
 

@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 final class OrmmaAppDelegate: NSObject, NSApplicationDelegate {
     private var pendingURLs: [URL] = []
+    let quickAskController = QuickAskPanelController()
 
     var onOpenURLs: (([URL]) -> Void)? {
         didSet {
@@ -18,6 +19,10 @@ final class OrmmaAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        GlobalHotKeyManager.shared.unregister()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -37,6 +42,7 @@ final class OrmmaAppDelegate: NSObject, NSApplicationDelegate {
 struct OrmmaApp: App {
     @NSApplicationDelegateAdaptor(OrmmaAppDelegate.self) var appDelegate
     @State private var state = OrmmaAppState()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         Window("Ormma", id: "main") {
@@ -45,6 +51,13 @@ struct OrmmaApp: App {
                 .onAppear {
                     appDelegate.onOpenURLs = { urls in
                         state.handleDroppedOrSelectedURLs(urls)
+                    }
+                    appDelegate.quickAskController.configure(state: state) {
+                        openWindow(id: "main")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                    GlobalHotKeyManager.shared.register { [weak appDelegate] in
+                        appDelegate?.quickAskController.toggle()
                     }
                 }
         }
@@ -74,6 +87,21 @@ struct OrmmaApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(state.currentAnswer?.citations.isEmpty ?? true)
+
+                Button("Open Cited File (⌘↵)") {
+                    if let path = state.selectedCitation?.chunk.documentPath ?? state.currentAnswer?.citations.first?.chunk.documentPath {
+                        state.openFile(at: path)
+                    }
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(state.currentAnswer?.citations.isEmpty ?? true)
+
+                Divider()
+
+                Button("Quick Ask Floating Panel") {
+                    appDelegate.quickAskController.toggle()
+                }
+                .disabled(state.databaseFatalError != nil)
             }
 
             CommandGroup(after: .pasteboard) {
@@ -133,13 +161,27 @@ struct OrmmaApp: App {
 
                 Divider()
 
-                ForEach(1...4, id: \.self) { num in
+                ForEach(1...5, id: \.self) { num in
                     Button("Inspect Citation [\(num)]") {
                         state.inspectCitationByNumber(num)
                     }
                     .keyboardShortcut(KeyEquivalent(Character("\(num)")), modifiers: .command)
                     .disabled((state.currentAnswer?.citations.count ?? 0) < num)
                 }
+
+                Divider()
+
+                Button("Previous Citation") {
+                    state.stepCitation(delta: -1)
+                }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+                .disabled((state.currentAnswer?.citations.count ?? 0) < 2)
+
+                Button("Next Citation") {
+                    state.stepCitation(delta: 1)
+                }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+                .disabled((state.currentAnswer?.citations.count ?? 0) < 2)
             }
 
             CommandGroup(replacing: .help) {
@@ -207,6 +249,37 @@ struct OrmmaApp: App {
                 .frame(width: 460, height: 220)
             } else {
                 SettingsView(state: state)
+            }
+        }
+
+        MenuBarExtra("Ormma", systemImage: "magnifyingglass") {
+            Button("Quick Ask (⌘⇧Space)") {
+                appDelegate.quickAskController.toggle()
+            }
+            .disabled(state.databaseFatalError != nil)
+
+            Button("Open Ormma") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+
+            Divider()
+
+            Button("Add Folder to Library…") {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+                state.addFolderViaPanel()
+            }
+            .disabled(state.databaseFatalError != nil)
+
+            if state.stats.documentCount > 0 {
+                Text("\(state.stats.documentCount) indexed files · 100% offline")
+            }
+
+            Divider()
+
+            Button("Quit Ormma") {
+                NSApp.terminate(nil)
             }
         }
     }

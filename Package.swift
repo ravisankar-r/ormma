@@ -59,6 +59,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("Carbon"),
                 .linkedFramework("PDFKit"),
                 .linkedFramework("QuickLookUI")
             ]

@@ -15,11 +15,13 @@ public struct HybridSearchEngine: Sendable {
         kindFilter: SourceKind? = nil,
         folderIdFilter: Int64? = nil,
         allowedFolderIds: Set<Int64>? = nil,
+        documentIdsFilter: Set<Int64>? = nil,
         limit: Int = 10
     ) async throws -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         if let allowed = allowedFolderIds, allowed.isEmpty { return [] }
+        if let docFilter = documentIdsFilter, docFilter.isEmpty { return [] }
 
         let contentTerms = TextTokenizer.contentTokens(from: trimmed)
         let uniqueStems = Array(Set(contentTerms.map { TextTokenizer.stem(IndexCryptoStore.foldToken($0)) }))
@@ -196,7 +198,22 @@ public struct HybridSearchEngine: Sendable {
         for item in topSemantic.prefix(usesNeural ? 30 : 25) { candidateIds.insert(item.chunkId) }
         guard !candidateIds.isEmpty else { return [] }
 
-        let chunksById = try await database.fetchChunks(ids: Array(candidateIds))
+        let allChunksById = try await database.fetchChunks(ids: Array(candidateIds))
+        let chunksById: [Int64: ChunkRecord]
+        if let docFilter = documentIdsFilter {
+            let filtered = allChunksById.filter { docFilter.contains($0.value.documentId) }
+            if !filtered.isEmpty {
+                chunksById = filtered
+            } else {
+                // When scoping to specific document(s) (e.g. dropped single file or follow-up thread),
+                // ensure all chunks of those documents are considered even if global top-K missed them!
+                let scopedChunks = try await database.fetchChunksForDocuments(ids: Array(docFilter))
+                chunksById = Dictionary(uniqueKeysWithValues: scopedChunks.map { ($0.id, $0) })
+            }
+        } else {
+            chunksById = allChunksById
+        }
+        guard !chunksById.isEmpty else { return [] }
         let maxBM25 = max(bm25Map.values.max() ?? 1.0, 1.0)
         let rrfK = 40.0
 

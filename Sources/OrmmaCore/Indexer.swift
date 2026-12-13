@@ -617,14 +617,15 @@ public actor LibraryIndexer {
             while !Task.isCancelled {
                 let pending = try await database.chunksMissingEmbeddings(limit: 40)
                 if pending.isEmpty { break }
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                let vectors = embedder.embedBatch(pending.map(\.embedInput))
                 var updates: [(Int64, Int32, Int64, [Float])] = []
                 updates.reserveCapacity(pending.count)
-                for item in pending {
-                    if Task.isCancelled {
-                        wasCancelled = true
-                        break
-                    }
-                    let vec = embedder.embed(item.embedInput)
+                for (idx, item) in pending.enumerated() {
+                    let vec = idx < vectors.count ? vectors[idx] : []
                     if !vec.isEmpty {
                         updates.append((item.chunkId, item.kindId, item.folderId, vec))
                     }

@@ -69,7 +69,11 @@ struct LibraryFilesView: View {
             } else {
                 List(filteredEntries) { entry in
                     HStack(spacing: 10) {
-                        Image(systemName: entry.status == .indexed ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        Image(
+                            systemName: entry.status == .indexed
+                                ? "checkmark.circle.fill"
+                                : (entry.status == .skippedEncrypted ? "lock.fill" : "exclamationmark.triangle.fill")
+                        )
                             .foregroundStyle(entry.status == .indexed ? OrmmaTheme.trustGreen : OrmmaTheme.accent)
                             .accessibilityLabel(entry.status.label)
 
