@@ -273,6 +273,10 @@ struct AnswerCanvasView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    if !state.threadHistory.isEmpty {
+                        threadTrailCard
+                    }
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text(answer.question)
                             .font(OrmmaTheme.questionHeadingFont)
@@ -288,6 +292,22 @@ struct AnswerCanvasView: View {
                                 .lineLimit(1)
 
                             Spacer()
+
+                            if answer.hasGroundedPassages && state.focusedDocuments.isEmpty {
+                                let uniqueCount = Set(answer.citations.map(\.chunk.documentId)).count
+                                Button {
+                                    state.focusOnCurrentAnswerCitations()
+                                } label: {
+                                    Label(
+                                        uniqueCount == 1 ? "Follow up in this file" : "Follow up in \(uniqueCount) files",
+                                        systemImage: "arrow.turn.down.right"
+                                    )
+                                    .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(OrmmaTheme.accent)
+                                .help("Scope follow-up questions to the cited source files")
+                            }
 
                             if answer.hasGroundedPassages {
                                 Button {
@@ -352,6 +372,49 @@ struct AnswerCanvasView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity)
         .background(OrmmaTheme.canvasBackground)
+    }
+
+    private var threadTrailCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.caption2)
+                    .foregroundStyle(OrmmaTheme.accent)
+                Text("Earlier in this thread (\(state.threadHistory.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(OrmmaTheme.inkSecondary)
+                Spacer()
+            }
+            ForEach(state.threadHistory) { prior in
+                Button {
+                    state.restoreThreadAnswer(prior)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.caption2)
+                            .foregroundStyle(OrmmaTheme.inkTertiary)
+                        Text(prior.question)
+                            .font(.caption)
+                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(prior.citations.count) cited")
+                            .font(.caption2)
+                            .foregroundStyle(OrmmaTheme.inkTertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(OrmmaTheme.subtleSurface.opacity(0.75)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(OrmmaTheme.cardBackground)
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(OrmmaTheme.hairline, lineWidth: 0.8))
+        )
     }
 
     private var focusedDocumentsBar: some View {

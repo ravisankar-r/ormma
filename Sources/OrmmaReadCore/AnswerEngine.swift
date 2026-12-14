@@ -302,6 +302,74 @@ public enum QuestionAnalyzer {
         )
     }
 
+    /// P2-12: General syntactic decomposition for dual-clause & comparative questions
+    /// (e.g., "What are the X and the Y for Z?", "What is A and what is B?", "Compare X and Y ...").
+    /// Uses pure English grammatical structure — zero domain word lists.
+    public static func decomposeDualQuery(_ question: String) -> [String]? {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 20 else { return nil }
+        let noTrailingQ = trimmed.hasSuffix("?") ? String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+
+        // Pattern 1: Two explicit wh-clauses joined by "and" (e.g. "What is the X and what is the Y")
+        let twoWhPattern = #"^((?:what|when|where|who|how\s+much|how\s+many|how\s+long|how\s+often)\s+.+?)\s*,?\s+and\s+((?:what|when|where|who|how\s+much|how\s+many|how\s+long|how\s+often)\s+.+)$"#
+        if let regex = try? NSRegularExpression(pattern: twoWhPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let r1 = Range(match.range(at: 1), in: noTrailingQ),
+           let r2 = Range(match.range(at: 2), in: noTrailingQ) {
+            let q1 = String(noTrailingQ[r1]).trimmingCharacters(in: .whitespacesAndNewlines) + "?"
+            let q2 = String(noTrailingQ[r2]).trimmingCharacters(in: .whitespacesAndNewlines) + "?"
+            if TextTokenizer.contentTokens(from: q1).count >= 2 && TextTokenizer.contentTokens(from: q2).count >= 2 {
+                return [q1, q2]
+            }
+        }
+
+        // Pattern 2: "What are/were the <clauseA> and the <clauseB> [shared prepositional suffix]?"
+        let dualThePattern = #"^(what\s+(?:are|were|is|was))\s+(the\s+.+?)\s+and\s+(the\s+.+)$"#
+        if let regex = try? NSRegularExpression(pattern: dualThePattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let r1 = Range(match.range(at: 2), in: noTrailingQ),
+           let r2 = Range(match.range(at: 3), in: noTrailingQ) {
+            var partA = String(noTrailingQ[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let partB = String(noTrailingQ[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Propagate a shared trailing prepositional phrase from partB onto partA if partA lacks one (e.g. "... for Acme Corp")
+            let prepPattern = #"\s+((?:for|of|in|on|from|under|regarding|to)\s+(?:the\s+)?[A-Za-z0-9][A-Za-z0-9\s\-'/&]+)$"#
+            if partA.range(of: #"\b(?:for|of|in|on|from|under)\b"#, options: [.regularExpression, .caseInsensitive]) == nil,
+               let prepRegex = try? NSRegularExpression(pattern: prepPattern, options: [.caseInsensitive]),
+               let pm = prepRegex.firstMatch(in: partB, range: NSRange(partB.startIndex..<partB.endIndex, in: partB)),
+               let pr = Range(pm.range(at: 1), in: partB) {
+                let sharedSuffix = String(partB[pr]).trimmingCharacters(in: .whitespacesAndNewlines)
+                partA = "\(partA) \(sharedSuffix)"
+            }
+
+            let q1 = "What is \(partA)?"
+            let q2 = "What is \(partB)?"
+            let t1 = TextTokenizer.contentTokens(from: q1)
+            let t2 = TextTokenizer.contentTokens(from: q2)
+            if t1.count >= 2 && t2.count >= 2 && Set(t1) != Set(t2) {
+                return [q1, q2]
+            }
+        }
+
+        // Pattern 3: Predicate-preserving comparative ("Compare the <attr> of/for/on/from <A> and/vs <B>")
+        // Always preserves the exact asked attribute on BOTH sub-queries so unanswerable comparatives still abstain.
+        let compareWithAttrPattern = #"^(?:compare|what\s+is\s+the\s+difference\s+between|what\s+are\s+the\s+differences\s+between)\s+(the\s+.+?\s+(?:of|for|on|from|in|between))\s+(.+?)\s+(?:and|vs\.?|versus)\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: compareWithAttrPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let rAttr = Range(match.range(at: 1), in: noTrailingQ),
+           let rA = Range(match.range(at: 2), in: noTrailingQ),
+           let rB = Range(match.range(at: 3), in: noTrailingQ) {
+            let attrPrefix = String(noTrailingQ[rAttr]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let sideA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let sideB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if TextTokenizer.contentTokens(from: sideA).count >= 1 && TextTokenizer.contentTokens(from: sideB).count >= 1 {
+                return ["What is \(attrPrefix) \(sideA)?", "What is \(attrPrefix) \(sideB)?"]
+            }
+        }
+
+        return nil
+    }
+
     private static func detectExpectedShape(_ qLower: String) -> ExpectedAnswerShape {
         // 1. Check explicit interrogative words FIRST so "Who sent the invoice?" is .person,
         //    "When is the rent due?" is .temporal, and "Why did the fee increase?" is .reason (P1-5).
@@ -468,12 +536,66 @@ public struct AnswerEngine: Sendable {
 
         let analyzed = QuestionAnalyzer.analyze(cleanedQuestion)
         let adjacentByChunkId = (try? await database.fetchAdjacentChunkTexts(for: Array(hits.prefix(12)).map(\.chunk))) ?? [:]
-        let grounding = selectGroundedOutcomes(
+        var grounding = selectGroundedOutcomes(
             hits: hits,
             analyzed: analyzed,
             corpusDocumentCount: scopedStats.documentCount,
             adjacentByChunkId: adjacentByChunkId
         )
+
+        // P2-12: Dual-clause & comparative query decomposition fallback:
+        // When a multi-part question ("What are the X and the Y?", "Compare A vs B") couldn't gather
+        // verified evidence for both clauses in one pass, decompose into 2 focused sub-queries and merge
+        // ONLY when BOTH sub-queries independently verify grounded passages (preventing half-unanswerable leaks).
+        if grounding.directCandidates.count < 2,
+           let subQueries = QuestionAnalyzer.decomposeDualQuery(cleanedQuestion),
+           subQueries.count == 2 {
+            var mergedDirect: [(hit: SearchHit, scopedText: String)] = []
+            var indexByChunkId: [Int64: Int] = [:]
+            var bothGrounded = true
+
+            for subQ in subQueries {
+                try Task.checkCancellation()
+                let subAnalyzed = QuestionAnalyzer.analyze(subQ)
+                let subRawHits = try await searchEngine.search(
+                    query: subQ,
+                    kindFilter: kindFilter,
+                    folderIdFilter: folderIdFilter,
+                    allowedFolderIds: allowedFolderIds,
+                    documentIdsFilter: documentIdsFilter,
+                    limit: 10
+                )
+                let subHits = subRawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
+                let subAdj = (try? await database.fetchAdjacentChunkTexts(for: Array(subHits.prefix(8)).map(\.chunk))) ?? [:]
+                let subGrounding = selectGroundedOutcomes(
+                    hits: subHits,
+                    analyzed: subAnalyzed,
+                    corpusDocumentCount: scopedStats.documentCount,
+                    adjacentByChunkId: subAdj
+                )
+                if let bestSub = subGrounding.directCandidates.first {
+                    if let existingIdx = indexByChunkId[bestSub.hit.chunk.id] {
+                        let existing = mergedDirect[existingIdx]
+                        if !existing.scopedText.contains(bestSub.scopedText) {
+                            mergedDirect[existingIdx] = (
+                                hit: existing.hit,
+                                scopedText: existing.scopedText + "\n\n" + bestSub.scopedText
+                            )
+                        }
+                    } else {
+                        indexByChunkId[bestSub.hit.chunk.id] = mergedDirect.count
+                        mergedDirect.append(bestSub)
+                    }
+                } else {
+                    bothGrounded = false
+                    break
+                }
+            }
+
+            if bothGrounded && !mergedDirect.isEmpty {
+                grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
+            }
+        }
         let groundedCandidates = grounding.directCandidates
 
         if groundedCandidates.isEmpty {
@@ -1283,6 +1405,15 @@ public struct AnswerEngine: Sendable {
         }
 
         // Check adjacent noun-noun compounds `(modifier, head)` whenever a compound half is lexically absent from focusContext.
+        // On natural prose (`!isCardOrList`), when BGE-Reranker-Base's 12-layer cross-attention is already positive (>= 0.0),
+        // trust full cross-attention for genuine synonym paraphrases ("radio channel" <-> "VHF Channel",
+        // "sleeping bag" <-> "cold-weather bag", "alder wood" <-> "alder logs").
+        // On structured item cards/registers (`isCardOrList == true`), ALWAYS verify missing compound parts so a card
+        // matching the entity header + generic word ("dishwasher" + "warranty") cannot mask a missing component ("compressor", "motor").
+        if !isCardOrList && CoreMLCrossEncoder.shared.isBGERerankerBase && fullCrossEncoderLogit >= 0.0 {
+            return true
+        }
+
         let focusFolded = IndexCryptoStore.foldToken(focusContext)
         let focusTokens = Set(TextTokenizer.allTokens(from: focusFolded))
         let focusStems = Set(focusTokens.map { TextTokenizer.stem($0) })
@@ -1293,17 +1424,10 @@ public struct AnswerEngine: Sendable {
             let has2 = containsTermStemOrMorph(n2, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
             if has1 && has2 { continue }
 
-            // English Right-Head Rule: when the compound's HEAD noun (`n2`) IS present and BGE-Reranker-Base
-            // is overwhelmingly confident (>= 2.8), trust full cross-attention for a paraphrased modifier (`n1`)
-            // (e.g. "radio channel" <-> "VHF Channel", "sleeping bag" <-> "cold-weather bag").
-            // Never bypass when the HEAD noun (`n2`) itself is missing (e.g. "dishwasher compressor" vs dishwasher pumps)!
-            if CoreMLCrossEncoder.shared.isBGERerankerBase && has2 && fullCrossEncoderLogit >= 2.8 { continue }
+            // If neither half appears lexically on non-card prose and full CE is positive, allow full-phrase paraphrase
+            if !isCardOrList && !has1 && !has2 && fullCrossEncoderLogit >= 0.0 { continue }
 
-            // If neither half appears lexically and full CE is positive, allow genuine full-phrase paraphrase
-            if !has1 && !has2 && fullCrossEncoderLogit >= 0.0 { continue }
-
-            // Otherwise verify the missing compound part directly against the passage via Cross-Encoder + BGE
-            // (allows "wood" <-> "larch cladding" via BGE/CE while rejecting "dishwasher" <-> "LG Refrigerator" and "compressor" <-> "pumps")
+            // Otherwise verify the missing compound part directly against the passage via Cross-Encoder + E5/BGE
             let missingPart = (!has1 && !has2) ? "\(n1) \(n2)" : (!has2 ? n2 : n1)
             let compCosFloor = embedder.usesMultilingualNeuralBiEncoder ? 0.81 : 0.66
             if let ce = CoreMLCrossEncoder.shared.score(query: missingPart, passage: focusContext) {

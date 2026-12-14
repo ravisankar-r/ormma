@@ -1,11 +1,11 @@
 # Ormma Product & Engineering Roadmap
 
-**Last updated:** 2026-12-11  
-**Current baseline (v1.0.0 Universal — `arm64` + `x86_64`):**
+**Last updated:** 2026-12-14  
+**Current baseline (v1.2 Universal — `arm64` + `x86_64`, P0 + P1 + P2 complete):**
 - **Accuracy (`ormma-eval`, 90 questions):** 91.1% overall (93.3% dev / 86.7% held-out), 90.6% answerable, 3.3% confident-wrong, 7.8% false refusal, 100.0% Exact Locator Accuracy, 100.0% Recall@10, ALL security checks passed.
-- **Test suite:** 46/46 unit tests passing.
-- **Neural stack:** Split-embedding CoreML FP16 + mmap'd `.emb4` (`intfloat/multilingual-e5-small` + `BAAI/bge-reranker-base`).
-- **Performance (2019 Intel Core i9 CPU):** `p50 = 1,792 ms` / `p95 = 4,105 ms`, `6.3 passages/sec` indexing, `~5.3 s` cold model load.
+- **Test suite:** 55/55 unit tests passing (zero compiler warnings).
+- **Neural stack:** Split-embedding CoreML FP16 + mmap'd `.emb4` (`intfloat/multilingual-e5-small` + `BAAI/bge-reranker-base`) with sequence-bucketed batching (`predictions(fromBatch:)`) and single-subject early-exit reranking.
+- **Performance (2019 Intel Core i9 CPU):** `p50 = 1,007.5 ms` (-44% vs v1.0.0's `1,792.5 ms`), `6.6 passages/sec` indexing, background prewarm on launch, `SIMD16<Int8>` + 50k+ coarse IVF vector scan.
 - **Bundle size:** 389 MB Universal `.app` (365 MB bundled neural models).
 - **Supported formats:** Notes (`.md`, `.txt`, `.rst`, `.org`), PDFs (`.pdf`), Saved Articles (`.html`, `.webarchive`), Emails (`.eml`, `.emlx`), Transcripts (`.vtt`, `.srt`), Documents & Books (`.docx`, `.rtf`, `.rtfd`, `.epub`), Spreadsheets (`.csv`, `.tsv`, `.xlsx`), Presentations (`.pptx`), Images/Screenshots via Vision OCR (`.png`, `.jpg`, `.heic`, `.tiff`, `.webp`).
 
@@ -47,15 +47,15 @@
 
 ## P2 — v1.2 Sprint: 95%+ Accuracy, Rich Inspector & Scale
 
-| # | Feature / Improvement | Area | Impact | Effort | Key Files / Notes |
-|---|---|---|---|---|---|
-| 12 | **Dual-clause & comparative query decomposition** | Accuracy | Very High | Medium | `AnswerEngine.swift` — split multi-part queries (`"What are X and Y?"`, `"Compare A vs B"`) into independent sub-queries and merge their verified citations cleanly. |
-| 13 | **Layout-aware PDF table reconstruction** | Accuracy | High | Medium | `DocumentParser.swift` — detect repeating X-column alignments from `PDFPage` character bounds on invoices/statements and emit structured `Row N — Col1: Val1 | Col2: Val2` rows. |
-| 14 | **Date- & metadata-aware search filters** | Accuracy / Feature | High | Medium | `HybridSearch.swift`, `Database.swift` — understand temporal and sender filters (*"invoices from last month"*, *"emails from Clara in 2026"*, *"edited this week"*) using indexed timestamps and parsed email/frontmatter metadata. |
-| 15 | **Rich Source Inspector previews** | UX | High | Medium | `SourceInspectorView.swift` — render `.csv`/`.xlsx` as a native scrollable table with the cited row highlighted, `.eml` as formatted header + body, and Markdown with rendered headings/tables/lists instead of raw text. |
-| 16 | **Scoped follow-up questions (multi-turn thread)** | Feature / UX | High | Medium | `AppState.swift`, `AnswerEngine.swift` — let users ask follow-up questions scoped to the currently cited document(s), resetting cleanly on Home / `⌘N`. |
-| 17 | **Accelerate `vDSP` / `SIMD16<Int8>` vector search + IVF at 50k+** | Speed / Scale | Medium | Medium | `Database.swift` — vectorize `QuantizedVectorMatrix.topK` with Accelerate/SIMD and add coarse clustering once libraries exceed 50k–100k passages. |
-| 18 | **Hard per-file watchdog & auto-respawn for `OrmmaParser.xpc`** | Security / Reliability | Medium | Small | `DocumentParser.swift`, `Indexer.swift` — forcibly invalidate and respawn a wedged XPC connection after 30 s and quarantine only the offending file. |
+| # | Feature / Improvement | Status | Area | Impact | Effort | Key Files / Notes |
+|---|---|---|---|---|---|---|
+| 12 | **Dual-clause & comparative query decomposition** | Done | Accuracy | Very High | Medium | `AnswerEngine.swift` — general syntactic `QuestionAnalyzer.decomposeDualQuery` splits dual-clause (`"What are the X and the Y?"`, two-wh queries) and comparative (`"Compare A vs B"`) questions into 2 sub-queries and merges verified citations only when both sides ground cleanly. |
+| 13 | **Layout-aware PDF table reconstruction** | Done | Accuracy | High | Medium | `DocumentParser.swift` — detects repeating multi-column aligned visual rows on `PDFPage` and emits structured `Columns: ...` / `Row N — Col1: Val1 \| Col2: Val2` rows while preserving SEC-06 invisible-text filtering. |
+| 14 | **Date- & metadata-aware search filters** | Done | Accuracy / Feature | High | Medium | `HybridSearch.swift` — `QueryMetadataHints` extracts explicit file-recency (`edited/modified this week/month/today/last week`) and email sender (`emails from <Name>`) cues and boosts matching `documentDate`, `documentAuthor`, and `documentKind`. |
+| 15 | **Rich Source Inspector previews** | Done | UX | High | Medium | `SourceInspectorView.swift` — native scrollable grid table for `.spreadsheet` with highlighted cited row, Mail-style header card for `.email`, and rendered Markdown blocks/code/headings for `.note`. |
+| 16 | **Scoped follow-up questions (multi-turn thread)** | Done | Feature / UX | High | Medium | `AppState.swift`, `AnswerCanvasView.swift` — one-click *"Follow up in these N files"* scopes follow-ups to cited documents with a clickable thread history trail, resetting cleanly on Home / `⌘N`. |
+| 17 | **Accelerate `vDSP` / `SIMD16<Int8>` vector search + IVF at 50k+** | Done | Speed / Scale | Medium | Medium | `Database.swift` — 4-way unrolled `SIMD16<Int8>` block loads + widening into `SIMD16<Int32>` accumulators, plus deterministic coarse-centroid IVF clustering automatically active at 50k+ passages. |
+| 18 | **Hard per-file watchdog & auto-respawn for `OrmmaParser.xpc`** | Done | Security / Reliability | Medium | Small | `DocumentParser.swift` — cancellable 30 s `DispatchWorkItem` watchdog immediately calls `connection.invalidate()` on timeout so launchd auto-respawns a fresh worker and isolates the offending file. |
 
 ---
 

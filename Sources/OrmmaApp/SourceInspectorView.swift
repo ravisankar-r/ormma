@@ -154,6 +154,24 @@ struct SourceInspectorView: View {
                 )
             }
             .id(citation.chunk.id)
+        } else if citation.chunk.documentKind == .spreadsheet {
+            SpreadsheetPassageInspectorView(
+                citation: citation,
+                context: state.passageContext
+            )
+            .id(citation.chunk.id)
+        } else if citation.chunk.documentKind == .email {
+            EmailPassageInspectorView(
+                citation: citation,
+                context: state.passageContext
+            )
+            .id(citation.chunk.id)
+        } else if citation.chunk.documentKind == .note {
+            MarkdownPassageInspectorView(
+                citation: citation,
+                context: state.passageContext
+            )
+            .id(citation.chunk.id)
         } else {
             TextPassageInspectorView(
                 citation: citation,
@@ -432,6 +450,429 @@ private struct TextPassageInspectorView: View {
         if let firstSentence = anchor.components(separatedBy: ". ").first, firstSentence.count >= 12,
            let range = attr.range(of: firstSentence, options: [.caseInsensitive, .diacriticInsensitive]) {
             attr[range].backgroundColor = OrmmaTheme.highlightWash
+        }
+        return attr
+    }
+}
+
+// MARK: - P2-15: Rich Spreadsheet Table Inspector
+
+private struct ParsedSpreadsheetRow: Identifiable {
+    let id: String
+    let rowLabel: String
+    let cells: [String]
+    let rawLine: String
+    let isCited: Bool
+}
+
+private struct SpreadsheetPassageInspectorView: View {
+    let citation: Citation
+    let context: PassageContext?
+
+    private var parsedTable: (headers: [String], rows: [ParsedSpreadsheetRow])? {
+        let passages = context?.surroundingChunks ?? [citation.chunk]
+        let combined = passages.map(\.text).joined(separator: "\n")
+        let lines = combined.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        var headers: [String] = []
+        var rows: [ParsedSpreadsheetRow] = []
+        let quoteNorm = citation.quote.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetText = citation.chunk.text.lowercased()
+
+        for (idx, line) in lines.enumerated() {
+            if line.hasPrefix("Columns:") {
+                let cols = line.dropFirst("Columns:".count)
+                    .split(separator: "|")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                if !cols.isEmpty && headers.isEmpty {
+                    headers = cols
+                }
+                continue
+            }
+            if line.hasPrefix("Row "), let dashRange = line.range(of: " — ") ?? line.range(of: " - ") {
+                let rowLabel = String(line[..<dashRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let body = String(line[dashRange.upperBound...])
+                let pairs = body.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+                var rowHeaders: [String] = []
+                var values: [String] = []
+                for pair in pairs {
+                    if let colonIdx = pair.firstIndex(of: ":") {
+                        let k = String(pair[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                        let v = String(pair[pair.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
+                        rowHeaders.append(k)
+                        values.append(v)
+                    } else {
+                        values.append(pair)
+                    }
+                }
+                if headers.isEmpty && !rowHeaders.isEmpty {
+                    headers = rowHeaders
+                }
+                let lowerLine = line.lowercased()
+                let isCited = (!quoteNorm.isEmpty && (lowerLine.contains(quoteNorm) || quoteNorm.contains(lowerLine)))
+                    || (!quoteNorm.isEmpty && quoteNorm.count >= 12 && lowerLine.contains(String(quoteNorm.prefix(32))))
+                    || (rows.isEmpty && targetText.contains(lowerLine))
+                rows.append(ParsedSpreadsheetRow(
+                    id: "\(idx)-\(rowLabel)",
+                    rowLabel: rowLabel,
+                    cells: values,
+                    rawLine: line,
+                    isCited: isCited
+                ))
+            }
+        }
+        guard !headers.isEmpty, !rows.isEmpty else { return nil }
+        return (headers, rows)
+    }
+
+    var body: some View {
+        if let table = parsedTable {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Cited row")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OrmmaTheme.accent)
+                        Text(citation.quote)
+                            .font(.callout)
+                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                            .textSelection(.enabled)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9)
+                            .fill(OrmmaTheme.highlightWash)
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(OrmmaTheme.accent.opacity(0.35), lineWidth: 0.8))
+                    )
+
+                    Text("Table preview (\(table.rows.count) \(table.rows.count == 1 ? "row" : "rows"))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: 0) {
+                                Text("#")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(OrmmaTheme.inkSecondary)
+                                    .frame(width: 62, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 7)
+                                ForEach(Array(table.headers.enumerated()), id: \.offset) { _, col in
+                                    Text(col)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(OrmmaTheme.inkPrimary)
+                                        .frame(minWidth: 108, maxWidth: 160, alignment: .leading)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 7)
+                                }
+                            }
+                            .background(OrmmaTheme.subtleSurface)
+
+                            Divider().opacity(0.6)
+
+                            ForEach(Array(table.rows.enumerated()), id: \.element.id) { idx, row in
+                                HStack(spacing: 0) {
+                                    Text(row.rowLabel)
+                                        .font(.caption.monospacedDigit().weight(row.isCited ? .bold : .regular))
+                                        .foregroundStyle(row.isCited ? OrmmaTheme.accent : OrmmaTheme.inkTertiary)
+                                        .frame(width: 62, alignment: .leading)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 6)
+
+                                    ForEach(0..<table.headers.count, id: \.self) { cIdx in
+                                        let val = cIdx < row.cells.count ? row.cells[cIdx] : ""
+                                        Text(val)
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                                            .lineLimit(3)
+                                            .frame(minWidth: 108, maxWidth: 160, alignment: .leading)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .background(
+                                    row.isCited
+                                        ? OrmmaTheme.highlightWash
+                                        : (idx % 2 == 1 ? OrmmaTheme.subtleSurface.opacity(0.45) : Color.clear)
+                                )
+                                Divider().opacity(0.35)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(OrmmaTheme.hairline, lineWidth: 0.8))
+                    }
+                }
+                .padding(16)
+            }
+        } else {
+            TextPassageInspectorView(citation: citation, context: context)
+        }
+    }
+}
+
+// MARK: - P2-15: Rich Email Inspector
+
+private struct EmailPassageInspectorView: View {
+    let citation: Citation
+    let context: PassageContext?
+
+    private var emailHeaders: (from: String?, to: String?, date: String?, subject: String?) {
+        var from = context?.documentAuthor
+        var to: String?
+        var date: String?
+        var subject = context?.documentSubject ?? citation.chunk.documentTitle
+
+        let sourceText = (context?.surroundingChunks.first?.text ?? citation.chunk.text)
+        for rawLine in sourceText.components(separatedBy: .newlines).prefix(10) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            let lower = line.lowercased()
+            if lower.hasPrefix("from:") && (from == nil || from!.isEmpty) {
+                from = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            } else if lower.hasPrefix("to:") && to == nil {
+                to = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            } else if lower.hasPrefix("date:") && date == nil {
+                date = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            } else if lower.hasPrefix("subject:") {
+                let s = String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces)
+                if !s.isEmpty { subject = s }
+            }
+        }
+        return (from, to, date, subject)
+    }
+
+    var body: some View {
+        let headers = emailHeaders
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    let initial = String((headers.from ?? headers.subject ?? "M").trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
+                    Text(initial.isEmpty ? "M" : initial)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(OrmmaTheme.accent)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(OrmmaTheme.accentSoft))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(headers.subject ?? citation.chunk.documentTitle)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                            .lineLimit(2)
+                        if let from = headers.from, !from.isEmpty {
+                            Text("From: \(from)")
+                                .font(.caption)
+                                .foregroundStyle(OrmmaTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                }
+                if let to = headers.to, !to.isEmpty {
+                    Text("To: \(to)")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+                if let date = headers.date, !date.isEmpty {
+                    Text("Date: \(date)")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(OrmmaTheme.subtleSurface.opacity(0.7))
+
+            Divider().opacity(0.6)
+
+            TextPassageInspectorView(citation: citation, context: context)
+        }
+    }
+}
+
+// MARK: - P2-15: Rich Markdown Inspector
+
+private struct MarkdownPassageInspectorView: View {
+    let citation: Citation
+    let context: PassageContext?
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Cited passage")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OrmmaTheme.accent)
+                        Text(renderedInlineMarkdown(citation.quote))
+                            .font(OrmmaTheme.readerProseFont)
+                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                    }
+                    .padding(13)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9)
+                            .fill(OrmmaTheme.highlightWash)
+                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(OrmmaTheme.accent.opacity(0.35), lineWidth: 0.8))
+                    )
+
+                    Divider().opacity(0.5)
+
+                    Text("In context")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+
+                    let passages = context?.surroundingChunks ?? [citation.chunk]
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(passages) { chunk in
+                            let isTarget = chunk.id == citation.chunk.id
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(chunk.locator)
+                                    .font(OrmmaTheme.metaLabelFont)
+                                    .foregroundStyle(isTarget ? OrmmaTheme.accent : OrmmaTheme.inkTertiary)
+
+                                renderedMarkdownBlocks(chunk.text, highlightQuote: isTarget ? citation.quote : nil)
+                            }
+                            .padding(isTarget ? 12 : 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(isTarget ? OrmmaTheme.accentSoft.opacity(0.65) : .clear)
+                            )
+                            .overlay(alignment: .leading) {
+                                if isTarget {
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(OrmmaTheme.accent)
+                                        .frame(width: 3)
+                                        .padding(.vertical, 4)
+                                }
+                            }
+                            .id(chunk.id)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    proxy.scrollTo(citation.chunk.id, anchor: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderedMarkdownBlocks(_ text: String, highlightQuote: String?) -> some View {
+        let lines = text.components(separatedBy: .newlines)
+        let blocks = parseBlocks(lines)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let content):
+                    Text(renderedInlineMarkdown(content))
+                        .font(level <= 1 ? .headline : (level == 2 ? .subheadline.weight(.semibold) : .callout.weight(.semibold)))
+                        .foregroundStyle(OrmmaTheme.inkPrimary)
+                        .textSelection(.enabled)
+                case .code(let content):
+                    Text(content)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(OrmmaTheme.inkPrimary)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(OrmmaTheme.subtleSurface))
+                        .textSelection(.enabled)
+                case .bullet(let content):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•")
+                            .foregroundStyle(OrmmaTheme.accent)
+                        Text(styledTextWithHighlight(content, highlightQuote: highlightQuote))
+                            .font(OrmmaTheme.readerProseFont)
+                            .lineSpacing(4)
+                            .foregroundStyle(OrmmaTheme.inkPrimary)
+                            .textSelection(.enabled)
+                    }
+                case .paragraph(let content):
+                    Text(styledTextWithHighlight(content, highlightQuote: highlightQuote))
+                        .font(OrmmaTheme.readerProseFont)
+                        .lineSpacing(4)
+                        .foregroundStyle(OrmmaTheme.inkPrimary)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+    }
+
+    private enum MDBlock {
+        case heading(Int, String)
+        case code(String)
+        case bullet(String)
+        case paragraph(String)
+    }
+
+    private func parseBlocks(_ lines: [String]) -> [MDBlock] {
+        var result: [MDBlock] = []
+        var inCode = false
+        var codeBuffer: [String] = []
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    result.append(.code(codeBuffer.joined(separator: "\n")))
+                    codeBuffer.removeAll()
+                    inCode = false
+                } else {
+                    inCode = true
+                }
+                continue
+            }
+            if inCode {
+                codeBuffer.append(line)
+                continue
+            }
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("### ") {
+                result.append(.heading(3, String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                result.append(.heading(2, String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                result.append(.heading(1, String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                result.append(.bullet(String(trimmed.dropFirst(2))))
+            } else {
+                result.append(.paragraph(trimmed))
+            }
+        }
+        if !codeBuffer.isEmpty {
+            result.append(.code(codeBuffer.joined(separator: "\n")))
+        }
+        return result
+    }
+
+    private func renderedInlineMarkdown(_ raw: String) -> AttributedString {
+        (try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(raw)
+    }
+
+    private func styledTextWithHighlight(_ raw: String, highlightQuote: String?) -> AttributedString {
+        var attr = renderedInlineMarkdown(raw)
+        guard let q = highlightQuote else { return attr }
+        let anchor = q.replacingOccurrences(of: "…", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard anchor.count >= 8 else { return attr }
+        if let r = attr.range(of: anchor, options: [.caseInsensitive, .diacriticInsensitive]) {
+            attr[r].backgroundColor = OrmmaTheme.highlightWash
+        } else if let firstSentence = anchor.components(separatedBy: ". ").first,
+                  firstSentence.count >= 12,
+                  let r = attr.range(of: firstSentence, options: [.caseInsensitive, .diacriticInsensitive]) {
+            attr[r].backgroundColor = OrmmaTheme.highlightWash
         }
         return attr
     }

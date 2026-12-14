@@ -700,11 +700,20 @@ public enum DocumentParser {
             return (visibleParts.joined(), hadFilteredInvisible)
         }
 
-        // Check for clean two-column layout so academic papers, brochures, and multi-column PDFs read column-by-column.
+        // P2-13: Layout-aware PDF table reconstruction (invoices, statements, schedules) using exact PDF character bounds.
+        if let tableFormatted = reconstructTabularPDFPageIfPresent(
+            page: page,
+            filterAttributed: filterAttributedString
+        ) {
+            return hasRenderMode3 ? PromptInjectionGuard.stripInjectedSentences(from: tableFormatted) : tableFormatted
+        }
+
+        // Check for clean two-column prose layouts.
         let pageBounds = page.bounds(for: .mediaBox)
         if pageBounds.width > 200,
            let fullSelection = page.selection(for: pageBounds) {
             let lineSelections = fullSelection.selectionsByLine()
+
             if lineSelections.count >= 10 {
                 let midX = pageBounds.minX + pageBounds.width * 0.5
                 struct PositionedLine {
@@ -784,6 +793,228 @@ public enum DocumentParser {
 
         let raw = page.string ?? ""
         return hasRenderMode3 ? PromptInjectionGuard.stripInjectedSentences(from: raw) : raw
+    }
+
+    private struct PDFCellFragment {
+        let minX: CGFloat
+        let maxX: CGFloat
+        let midY: CGFloat
+        let text: String
+    }
+
+    /// P2-13: Detects repeating multi-column aligned table blocks on a `PDFPage` using exact word-selection
+    /// geometry (`page.selection(for: wordRange)?.bounds(for: page)`), grouping words by visual Y-baseline
+    /// and splitting columns on horizontal X-gaps (`>= 14 pt`), emitting `Columns: ...` / `Row N — Col1: Val1 | Col2: Val2`
+    /// while leaving surrounding non-tabular prose untouched and preserving SEC-06 invisible-text filtering.
+    private static func reconstructTabularPDFPageIfPresent(
+        page: PDFPage,
+        filterAttributed: (NSAttributedString, PDFSelection?) -> (text: String, hadFilteredInvisible: Bool)
+    ) -> String? {
+        guard let pageString = page.string, pageString.count >= 24, pageString.count <= 24_000 else {
+            return nil
+        }
+
+        // Apply SEC-06 invisible-text filter once on the page so invisible words never enter reconstructed tables.
+        let visiblePageText: String
+        if let attr = page.attributedString, attr.length > 0 {
+            visiblePageText = filterAttributed(attr, nil).text
+        } else {
+            visiblePageText = pageString
+        }
+        guard !visiblePageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+
+        guard let wordRegex = try? NSRegularExpression(pattern: #"\S+"#) else { return nil }
+        let nsPage = pageString as NSString
+        let matches = wordRegex.matches(in: pageString, range: NSRange(location: 0, length: nsPage.length))
+        guard matches.count >= 6, matches.count <= 1_500 else { return nil }
+
+        struct WordBox {
+            let text: String
+            let rect: CGRect
+        }
+
+        var wordBoxes: [WordBox] = []
+        wordBoxes.reserveCapacity(matches.count)
+        var charWidthSum: CGFloat = 0
+        var charWidthCount = 0
+
+        for m in matches {
+            let w = nsPage.substring(with: m.range)
+            guard let sel = page.selection(for: m.range) else { continue }
+            let rect = sel.bounds(for: page)
+            guard rect.width > 0.5, rect.height > 1.0 else { continue }
+            if !w.isEmpty {
+                let perChar = rect.width / CGFloat(w.count)
+                if perChar > 1.0 && perChar < 25.0 {
+                    charWidthSum += perChar
+                    charWidthCount += 1
+                }
+            }
+            wordBoxes.append(WordBox(text: w, rect: rect))
+        }
+        guard wordBoxes.count >= 6, charWidthCount > 0 else { return nil }
+        let avgCharW = charWidthSum / CGFloat(charWidthCount)
+        let colGap = max(14.0, avgCharW * 2.6)
+
+        // Group words into visual rows (top-to-bottom descending Y, tolerance 5.0 pt)
+        wordBoxes.sort { a, b in
+            if abs(a.rect.midY - b.rect.midY) > 5.0 { return a.rect.midY > b.rect.midY }
+            return a.rect.minX < b.rect.minX
+        }
+        var rawWordRows: [[WordBox]] = []
+        for wb in wordBoxes {
+            if let last = rawWordRows.last, let refY = last.first?.rect.midY, abs(wb.rect.midY - refY) <= 5.0 {
+                rawWordRows[rawWordRows.count - 1].append(wb)
+            } else {
+                rawWordRows.append([wb])
+            }
+        }
+        guard rawWordRows.count >= 3 else { return nil }
+
+        // Split each visual row into cell fragments wherever horizontal X-gap >= colGap
+        var visualRows: [[PDFCellFragment]] = []
+        visualRows.reserveCapacity(rawWordRows.count)
+
+        for var wRow in rawWordRows {
+            wRow.sort { $0.rect.minX < $1.rect.minX }
+            var cells: [PDFCellFragment] = []
+            var words: [String] = []
+            var cellMinX: CGFloat = wRow[0].rect.minX
+            var cellMaxX: CGFloat = wRow[0].rect.maxX
+            let rowMidY: CGFloat = wRow[0].rect.midY
+            var prevMaxX: CGFloat?
+
+            func flush() {
+                guard !words.isEmpty else { return }
+                let text = words.joined(separator: " ")
+                if !text.isEmpty, visiblePageText.contains(text) {
+                    cells.append(PDFCellFragment(minX: cellMinX, maxX: cellMaxX, midY: rowMidY, text: text))
+                }
+                words.removeAll(keepingCapacity: true)
+            }
+
+            for wb in wRow {
+                if let pMax = prevMaxX, (wb.rect.minX - pMax) >= colGap {
+                    flush()
+                    cellMinX = wb.rect.minX
+                    cellMaxX = wb.rect.maxX
+                }
+                words.append(wb.text)
+                cellMinX = min(cellMinX, wb.rect.minX)
+                cellMaxX = max(cellMaxX, wb.rect.maxX)
+                prevMaxX = wb.rect.maxX
+            }
+            flush()
+            if !cells.isEmpty {
+                visualRows.append(cells)
+            }
+        }
+        guard visualRows.count >= 3 else { return nil }
+
+        // Identify contiguous runs of >= 3 multi-column rows (2..8 compact cells per row)
+        var outputLines: [String] = []
+        var reconstructedAnyTable = false
+        var idx = 0
+
+        while idx < visualRows.count {
+            let row = visualRows[idx]
+            let isCompactMultiCol = row.count >= 2 && row.count <= 8
+                && row.allSatisfy { $0.text.count <= 60 }
+
+            if isCompactMultiCol {
+                var endIdx = idx
+                while endIdx < visualRows.count {
+                    let r = visualRows[endIdx]
+                    if r.count >= 2 && r.count <= 8 && r.allSatisfy({ $0.text.count <= 60 }) {
+                        endIdx += 1
+                    } else {
+                        break
+                    }
+                }
+
+                let block = Array(visualRows[idx..<endIdx])
+                if block.count >= 3, let formattedBlock = formatAlignedPDFTableBlock(block) {
+                    reconstructedAnyTable = true
+                    outputLines.append(contentsOf: formattedBlock)
+                    idx = endIdx
+                    continue
+                }
+            }
+
+            outputLines.append(row.map(\.text).joined(separator: " "))
+            idx += 1
+        }
+
+        return reconstructedAnyTable ? outputLines.joined(separator: "\n") : nil
+    }
+
+    private static func formatAlignedPDFTableBlock(_ rows: [[PDFCellFragment]]) -> [String]? {
+        guard rows.count >= 3 else { return nil }
+        // Determine modal column count across the block
+        var colCounts: [Int: Int] = [:]
+        for r in rows { colCounts[r.count, default: 0] += 1 }
+        guard let (targetCols, freq) = colCounts.max(by: { $0.value < $1.value }),
+              targetCols >= 2, targetCols <= 8,
+              Double(freq) / Double(rows.count) >= 0.70 else {
+            return nil
+        }
+
+        // Guard against 2-column prose paragraphs: if targetCols == 2, require short tabular cells (avg <= 28 chars)
+        // or at least one column predominantly containing numbers/currency/dates.
+        if targetCols == 2 {
+            let allCells = rows.flatMap { $0.map(\.text) }
+            let avgLen = Double(allCells.reduce(0) { $0 + $1.count }) / Double(max(1, allCells.count))
+            let hasNumericCells = rows.dropFirst().filter { row in
+                row.contains { $0.text.rangeOfCharacter(from: .decimalDigits) != nil }
+            }.count
+            if avgLen > 28 && hasNumericCells < rows.count / 2 {
+                return nil
+            }
+        }
+
+        // Verify X-coordinate column alignment across rows that have `targetCols` cells
+        let fullRows = rows.filter { $0.count == targetCols }
+        guard fullRows.count >= 3 else { return nil }
+        var colAnchorX = [CGFloat](repeating: 0, count: targetCols)
+        for c in 0..<targetCols {
+            let xs = fullRows.map { $0[c].minX }.sorted()
+            colAnchorX[c] = xs[xs.count / 2]
+        }
+        let alignedRows = fullRows.filter { row in
+            (0..<targetCols).allSatisfy { c in abs(row[c].minX - colAnchorX[c]) <= 36.0 }
+        }
+        guard Double(alignedRows.count) / Double(fullRows.count) >= 0.75 else {
+            return nil
+        }
+
+        // Check whether row 0 looks like a text header row (short labels, no currency amounts)
+        let firstRow = rows[0]
+        let looksLikeHeader = firstRow.count == targetCols
+            && firstRow.allSatisfy { cell in
+                cell.text.count <= 32
+                    && !cell.text.contains("$")
+                    && !cell.text.contains("€")
+                    && !cell.text.contains("£")
+                    && cell.text.range(of: #"^\d[\d,\.\-/%]*$"#, options: .regularExpression) == nil
+            }
+
+        let headers: [String] = looksLikeHeader
+            ? firstRow.map(\.text)
+            : (1...targetCols).map { "Col \($0)" }
+        let dataRows = looksLikeHeader ? Array(rows.dropFirst()) : rows
+        guard !dataRows.isEmpty else { return nil }
+
+        var out: [String] = []
+        out.append("Columns: \(headers.joined(separator: " | "))")
+        for (idx, row) in dataRows.enumerated() {
+            var pairs: [String] = []
+            for (cIdx, frag) in row.enumerated() {
+                let colName = cIdx < headers.count ? headers[cIdx] : "Col \(cIdx + 1)"
+                pairs.append("\(colName): \(frag.text)")
+            }
+            out.append("Row \(idx + 1) — \(pairs.joined(separator: " | "))")
+        }
+        return out
     }
 
     /// Low-resolution rendered page sample used lazily ONLY when a PDF page contains near-white text,
@@ -1086,6 +1317,18 @@ public enum DocumentParser {
                     return
                 }
 
+                // Hard 30-second per-file watchdog (SPEC-07 / S-3 / P2-18):
+                // Immediately invalidates a wedged XPC connection on timeout so launchd respawns a fresh worker,
+                // and cancels cleanly as soon as parsing finishes.
+                let watchdog = DispatchWorkItem { [weak connection] in
+                    connection?.invalidate()
+                    resumer.resume((nil, "timeout"))
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + maxParseDurationSeconds,
+                    execute: watchdog
+                )
+
                 proxy.parseFileHandle(
                     handle,
                     fileName: effectiveName,
@@ -1093,12 +1336,8 @@ public enum DocumentParser {
                     fileSize: fileSize,
                     modifiedAtTimestamp: modifiedAt.timeIntervalSince1970
                 ) { data, errStr in
+                    watchdog.cancel()
                     resumer.resume((data, errStr))
-                }
-
-                // Hard 30-second timeout per file in XPC helper (SPEC-07 / S-3).
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + maxParseDurationSeconds) {
-                    resumer.resume((nil, "timeout"))
                 }
             }
         } onCancel: {
