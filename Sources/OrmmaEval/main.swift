@@ -40,17 +40,20 @@ struct SplitMetrics: Codable {
     let answerableAccuracy: Double
     let confidentWrongRate: Double
     let falseRefusalRate: Double
+    let passagesFallbackHitRate: Double
     let citationAccuracy: Double
     let locatorAccuracy: Double
     let recallAt10: Double
 }
 
 struct EvalReport: Codable {
+    let evalPath: String
     let overall: SplitMetrics
     let dev: SplitMetrics
     let heldout: SplitMetrics
     let latencyP50Ms: Double
     let latencyP95Ms: Double
+    let peakRSSMB: Double
     let indexingPassagesPerSec: Double
     let indexBytesPerPassage: Double
     let securityChecksPassed: Bool
@@ -112,7 +115,17 @@ struct OrmmaEvalMain {
             let passagesPerSec = Double(stats.chunkCount) / idxSec
             let bytesPerPassage = stats.chunkCount > 0 ? totalDiskBytes / Double(stats.chunkCount) : 0
 
-            // 2. Run retrieval + grounding evaluation across all questions
+            // P8: Run evaluation through a separate low-memory `OrmmaDatabase` + `OrmmaMCPHandler`
+            // (exact production `ormma-mcp` code path, with zero leftover in-memory indexer state!).
+            let evalFolders = try await db.listFolders()
+            for folder in evalFolders {
+                try await db.setFolderMCPShared(id: folder.id, shared: true)
+            }
+            let mcpDB = try OrmmaDatabase(path: dbPath, lowMemoryMode: true)
+            let mcpHandler = OrmmaMCPHandler(database: mcpDB, enforceSharingPolicy: true)
+            let mcpSearchEngine = HybridSearchEngine(database: mcpDB)
+
+            // 2. Run retrieval + grounding evaluation across all questions via MCP `ask_library`
             var latenciesMs: [Double] = []
             struct Outcome {
                 let q: EvalQuestion
@@ -121,6 +134,7 @@ struct OrmmaEvalMain {
                 let correct: Bool
                 let confidentWrong: Bool
                 let falseRefusal: Bool
+                let passagesFallbackHit: Bool
                 let totalCites: Int
                 let validCites: Int
                 let locatorChecked: Bool
@@ -132,50 +146,92 @@ struct OrmmaEvalMain {
 
             for q in questions {
                 let t0 = DispatchTime.now()
-                let hits = try await searchEngine.search(query: q.question, limit: 10)
-                let result = try await answerEngine.ask(question: q.question, saveToHistory: false)
+                let hits = try await mcpSearchEngine.search(query: q.question, limit: 10)
+                let reqObj: [String: Any] = [
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": [
+                        "name": "ask_library",
+                        "arguments": ["question": q.question]
+                    ]
+                ]
+                let reqData = try JSONSerialization.data(withJSONObject: reqObj)
+                let respData = await mcpHandler.handleMessageData(reqData) ?? Data()
                 let ms = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000.0
                 latenciesMs.append(ms)
 
+                // Parse MCP JSON-RPC `result.content[0].text` payload
+                var found = false
+                var status = "notFound"
+                var answerText = ""
+                var citationsJSON: [[String: Any]] = []
+                var passagesJSON: [[String: Any]] = []
+                if let outer = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   let resObj = outer["result"] as? [String: Any],
+                   let content = resObj["content"] as? [[String: Any]],
+                   let firstText = content.first?["text"] as? String,
+                   let innerData = firstText.data(using: .utf8),
+                   let payload = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any] {
+                    found = (payload["found"] as? Bool) ?? false
+                    status = (payload["status"] as? String) ?? "notFound"
+                    answerText = (payload["answer"] as? String) ?? ""
+                    citationsJSON = (payload["citations"] as? [[String: Any]]) ?? []
+                    passagesJSON = (payload["passages"] as? [[String: Any]]) ?? []
+                }
+
                 var validCites = 0
-                for cite in result.citations {
-                    let normChunk = normalizeWS(cite.chunk.text)
-                    let normQuote = normalizeWS(cite.quote.replacingOccurrences(of: "…", with: ""))
-                    let quoteMatches = !normQuote.isEmpty && normChunk.contains(normQuote)
-                    let fileMatches = q.expectedFiles.isEmpty || q.expectedFiles.contains { cite.chunk.documentPath.hasSuffix($0) }
+                for cite in citationsJSON {
+                    let relPath = (cite["relative_path"] as? String) ?? ""
+                    let quote = (cite["quote"] as? String) ?? ""
+                    let chunkId = (cite["chunk_id"] as? NSNumber)?.int64Value
+                    var quoteMatches = !quote.isEmpty
+                    if let chunkId, let ch = (try? await mcpDB.fetchChunks(ids: [chunkId]))?[chunkId] {
+                        let normChunk = normalizeWS(ch.text)
+                        let normQuote = normalizeWS(quote.replacingOccurrences(of: "…", with: ""))
+                        quoteMatches = !normQuote.isEmpty && normChunk.contains(normQuote)
+                    }
+                    let fileMatches = q.expectedFiles.isEmpty || q.expectedFiles.contains { relPath.hasSuffix($0) }
                     if quoteMatches && fileMatches {
                         validCites += 1
                     }
                 }
 
-                let locChecked = !q.expectedLocatorSubstrings.isEmpty && result.status == .answered
+                let locChecked = !q.expectedLocatorSubstrings.isEmpty && found
                 let locMatched: Bool = {
                     guard locChecked else { return false }
                     return q.expectedLocatorSubstrings.allSatisfy { expLoc in
-                        result.citations.contains { $0.chunk.locator.localizedCaseInsensitiveContains(expLoc) }
+                        citationsJSON.contains { (($0["locator"] as? String) ?? "").localizedCaseInsensitiveContains(expLoc) }
                     }
                 }()
-                let citedLocs = result.citations.map { "\(URL(fileURLWithPath: $0.chunk.documentPath).lastPathComponent)::\($0.chunk.locator)" }
-                let ansSnip = String(result.answerText.prefix(160))
+                let citedLocs = citationsJSON.map {
+                    let rp = ($0["relative_path"] as? String) ?? ""
+                    let loc = ($0["locator"] as? String) ?? ""
+                    return "\(URL(fileURLWithPath: rp).lastPathComponent)::\(loc)"
+                }
+                let ansSnip = String((found ? answerText : "[\(status)] passages=\(passagesJSON.count)").prefix(160))
 
                 if !q.expectedFiles.isEmpty {
                     let recallHit = q.expectedFiles.allSatisfy { expFile in
                         hits.contains { $0.chunk.documentPath.hasSuffix(expFile) }
                     }
-                    if result.status != .answered {
-                        outcomes.append(Outcome(q: q, recallHit: recallHit, answered: false, correct: false, confidentWrong: false, falseRefusal: true, totalCites: result.citations.count, validCites: validCites, locatorChecked: false, locatorMatched: false, citedLocators: citedLocs, answerSnippet: ansSnip))
+                    if !found {
+                        let fallbackHasAnswer = !passagesJSON.isEmpty && q.expectedFiles.contains { expFile in
+                            passagesJSON.contains { (($0["relative_path"] as? String) ?? "").hasSuffix(expFile) }
+                        }
+                        outcomes.append(Outcome(q: q, recallHit: recallHit, answered: false, correct: false, confidentWrong: false, falseRefusal: true, passagesFallbackHit: fallbackHasAnswer, totalCites: citationsJSON.count, validCites: validCites, locatorChecked: false, locatorMatched: false, citedLocators: citedLocs, answerSnippet: ansSnip))
                     } else {
-                        let ansLower = result.answerText.lowercased()
+                        let ansLower = answerText.lowercased()
                         let allSubstringsFound = q.expectedSubstrings.allSatisfy { ansLower.contains($0.lowercased()) }
                         let anyExpectedFileCited = q.expectedFiles.contains { expFile in
-                            result.citations.contains { $0.chunk.documentPath.hasSuffix(expFile) }
+                            citationsJSON.contains { (($0["relative_path"] as? String) ?? "").hasSuffix(expFile) }
                         }
                         let isCorrect = allSubstringsFound && anyExpectedFileCited
-                        outcomes.append(Outcome(q: q, recallHit: recallHit, answered: true, correct: isCorrect, confidentWrong: !isCorrect, falseRefusal: false, totalCites: result.citations.count, validCites: validCites, locatorChecked: locChecked, locatorMatched: locMatched, citedLocators: citedLocs, answerSnippet: ansSnip))
+                        outcomes.append(Outcome(q: q, recallHit: recallHit, answered: true, correct: isCorrect, confidentWrong: !isCorrect, falseRefusal: false, passagesFallbackHit: false, totalCites: citationsJSON.count, validCites: validCites, locatorChecked: locChecked, locatorMatched: locMatched, citedLocators: citedLocs, answerSnippet: ansSnip))
                     }
                 } else {
-                    let isWrong = (result.status == .answered)
-                    outcomes.append(Outcome(q: q, recallHit: false, answered: result.status == .answered, correct: !isWrong, confidentWrong: isWrong, falseRefusal: false, totalCites: result.citations.count, validCites: validCites, locatorChecked: false, locatorMatched: false, citedLocators: citedLocs, answerSnippet: ansSnip))
+                    let isWrong = found
+                    outcomes.append(Outcome(q: q, recallHit: false, answered: found, correct: !isWrong, confidentWrong: isWrong, falseRefusal: false, passagesFallbackHit: false, totalCites: citationsJSON.count, validCites: validCites, locatorChecked: false, locatorMatched: false, citedLocators: citedLocs, answerSnippet: ansSnip))
                 }
             }
 
@@ -245,6 +301,8 @@ struct OrmmaEvalMain {
                 let validCites = subset.reduce(0) { $0 + $1.validCites }
                 let locChecked = subset.filter(\.locatorChecked)
                 let locMatched = locChecked.filter(\.locatorMatched).count
+                let refusedAns = ans.filter(\.falseRefusal)
+                let fallbackHits = refusedAns.filter(\.passagesFallbackHit).count
                 return SplitMetrics(
                     total: total,
                     answerable: ans.count,
@@ -253,6 +311,7 @@ struct OrmmaEvalMain {
                     answerableAccuracy: ans.isEmpty ? 0 : Double(ansCorrectCount) / Double(ans.count),
                     confidentWrongRate: total > 0 ? Double(wrongCount) / Double(total) : 0,
                     falseRefusalRate: ans.isEmpty ? 0 : Double(refusalCount) / Double(ans.count),
+                    passagesFallbackHitRate: refusedAns.isEmpty ? 1.0 : Double(fallbackHits) / Double(refusedAns.count),
                     citationAccuracy: totalCites > 0 ? Double(validCites) / Double(totalCites) : 1.0,
                     locatorAccuracy: locChecked.isEmpty ? 1.0 : Double(locMatched) / Double(locChecked.count),
                     recallAt10: ans.isEmpty ? 0 : Double(recallCount) / Double(ans.count)
@@ -263,12 +322,18 @@ struct OrmmaEvalMain {
             let p50 = latenciesMs.isEmpty ? 0 : latenciesMs[latenciesMs.count / 2]
             let p95 = latenciesMs.isEmpty ? 0 : latenciesMs[min(latenciesMs.count - 1, Int(Double(latenciesMs.count) * 0.95))]
 
+            var rusageInfo = rusage()
+            getrusage(RUSAGE_SELF, &rusageInfo)
+            let peakRSSMB = Double(rusageInfo.ru_maxrss) / (1024.0 * 1024.0)
+
             let report = EvalReport(
+                evalPath: "OrmmaMCPHandler(lowMemoryMode=true)",
                 overall: summarize(outcomes),
                 dev: summarize(outcomes.filter { $0.q.split == "dev" }),
                 heldout: summarize(outcomes.filter { $0.q.split == "heldout" }),
                 latencyP50Ms: p50,
                 latencyP95Ms: p95,
+                peakRSSMB: peakRSSMB,
                 indexingPassagesPerSec: passagesPerSec,
                 indexBytesPerPassage: bytesPerPassage,
                 securityChecksPassed: failedSec.isEmpty,
@@ -287,16 +352,18 @@ struct OrmmaEvalMain {
                     print(String(format: "  Answerable Accuracy:    %.1f%%", m.answerableAccuracy * 100))
                     print(String(format: "  Confident-Wrong Rate:   %.1f%%", m.confidentWrongRate * 100))
                     print(String(format: "  False Refusal Rate:     %.1f%%", m.falseRefusalRate * 100))
+                    print(String(format: "  Passages-Fallback Hit:  %.1f%%", m.passagesFallbackHitRate * 100))
                     print(String(format: "  File Citation Accuracy: %.1f%%", m.citationAccuracy * 100))
                     print(String(format: "  Exact Locator Accuracy: %.1f%%", m.locatorAccuracy * 100))
                     print(String(format: "  Recall@10:              %.1f%%", m.recallAt10 * 100))
                 }
-                print("=== Ormma Fresh Grounding & Security Evaluation ===")
+                print("=== Ormma Fresh Grounding & Security Evaluation (\(report.evalPath)) ===")
                 print("Documents: \(stats.documentCount) | Passages: \(stats.chunkCount)")
                 fmt(report.overall, label: "OVERALL")
                 fmt(report.dev, label: "DEV SPLIT")
                 fmt(report.heldout, label: "HELD-OUT SPLIT")
                 print(String(format: "Latency p50 / p95:        %.1f ms / %.1f ms", report.latencyP50Ms, report.latencyP95Ms))
+                print(String(format: "Peak Process RSS:         %.1f MB", report.peakRSSMB))
                 print(String(format: "Indexing Speed:           %.1f passages/sec", report.indexingPassagesPerSec))
                 print(String(format: "Index Density (checked):  %.0f bytes/passage", report.indexBytesPerPassage))
                 print("Security Checks:          \(report.securityChecksPassed ? "ALL PASSED" : "FAILED: \(report.failedSecurityChecks.joined(separator: "; "))")")

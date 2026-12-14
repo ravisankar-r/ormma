@@ -220,7 +220,8 @@ public actor LibraryIndexer {
 
             // Content-hash fast path for renames & duplicates (ARCH-09)!
             if let hash = Self.streamingSHA256(at: fileURL, ext: ext) {
-                let renameSource = missingByHash[hash]
+                let keyedHash = await database.keyedContentHash(hash)
+                let renameSource = missingByHash[keyedHash] ?? missingByHash[hash]
                 let isNewDoc = (renameSource == nil && folderExisting[stdPath] == nil && globalExisting[stdPath] == nil)
                 if let limit = maxDocumentsLimit, isNewDoc, currentTotalDocs >= limit {
                     try? await database.upsertFileStatus(IndexedFileEntry(
@@ -239,6 +240,7 @@ public actor LibraryIndexer {
                     isRenameFromPath: renameSource
                 )) == true {
                     if let old = renameSource {
+                        missingByHash.removeValue(forKey: keyedHash)
                         missingByHash.removeValue(forKey: hash)
                         relinkedOldPaths.insert(old)
                         try? await database.deleteFileStatus(path: old)
@@ -458,7 +460,8 @@ public actor LibraryIndexer {
             // Content-hash fast path (ARCH-09): renames & duplicates reuse existing chunks + int8 embeddings in < 5 ms!
             // Bypassed during `forceReindex` so parser/embedding model upgrades genuinely re-parse & re-embed every file.
             if !forceReindex, let hash = Self.streamingSHA256(at: fileURL, ext: ext) {
-                let renameOldPath = missingByHash[hash]
+                let keyedHash = await database.keyedContentHash(hash)
+                let renameOldPath = missingByHash[keyedHash] ?? missingByHash[hash]
                 if (try? await database.cloneOrRelinkByContentHash(
                     contentHash: hash,
                     targetFolderId: folder.id,
@@ -468,6 +471,7 @@ public actor LibraryIndexer {
                     isRenameFromPath: renameOldPath
                 )) == true {
                     if let old = renameOldPath {
+                        missingByHash.removeValue(forKey: keyedHash)
                         missingByHash.removeValue(forKey: hash)
                         relinkedOldPaths.insert(old)
                     }
@@ -553,7 +557,8 @@ public actor LibraryIndexer {
                 let statusEntry: IndexedFileEntry
                 switch outcome {
                 case .parsed(let parsed):
-                    if !forceReindex, let prev = folderExisting[stdPath], prev.hash == parsed.document.contentHash {
+                    let keyedHash = await database.keyedContentHash(parsed.document.contentHash)
+                    if !forceReindex, let prev = folderExisting[stdPath], prev.hash == keyedHash || prev.hash == parsed.document.contentHash {
                         unchangedCount += 1
                         statusEntry = IndexedFileEntry(
                             folderId: folder.id, path: stdPath, fileName: fileName,
@@ -612,7 +617,8 @@ public actor LibraryIndexer {
             }
         }
 
-        // Phase 2: populate any deferred semantic embeddings in cancellable batches.
+        // Phase 2: populate any deferred semantic embeddings in cancellable, memory-bounded batches (F1, F5).
+        // Drains autorelease pools each batch and yields politely under Low Power Mode or high thermal pressure.
         if !wasCancelled {
             while !Task.isCancelled {
                 let pending = try await database.chunksMissingEmbeddings(limit: 40)
@@ -621,7 +627,17 @@ public actor LibraryIndexer {
                     wasCancelled = true
                     break
                 }
-                let vectors = embedder.embedBatch(pending.map(\.embedInput))
+                let thermal = ProcessInfo.processInfo.thermalState
+                if ProcessInfo.processInfo.isLowPowerModeEnabled || thermal == .serious || thermal == .critical {
+                    try? await Task.sleep(for: .milliseconds(thermal == .critical ? 400 : 120))
+                    if Task.isCancelled {
+                        wasCancelled = true
+                        break
+                    }
+                }
+                let vectors: [[Float]] = autoreleasepool {
+                    embedder.embedBatch(pending.map(\.embedInput))
+                }
                 var updates: [(Int64, Int32, Int64, [Float])] = []
                 updates.reserveCapacity(pending.count)
                 for (idx, item) in pending.enumerated() {
@@ -653,11 +669,12 @@ public actor LibraryIndexer {
                 try await database.deleteDocuments(ids: deletedIds)
                 anyFileStatusChanged = true
             }
-            // Fast path on unchanged re-scan: avoid rewriting tens of thousands of unchanged file_statuses rows!
+            // Fast path on unchanged re-scan: O(n) Set lookup instead of O(n^2) contains (F5).
             if anyFileStatusChanged || !toParse.isEmpty {
+                var seenStatusPaths = Set(fileStatuses.map(\.path))
                 for item in discovery.supported where folderExisting[item.path] != nil {
                     let stdPath = item.path
-                    if !fileStatuses.contains(where: { $0.path == stdPath }) {
+                    if seenStatusPaths.insert(stdPath).inserted {
                         fileStatuses.append(IndexedFileEntry(
                             folderId: folder.id, path: stdPath, fileName: item.url.lastPathComponent,
                             kind: SourceKind.from(fileExtension: item.url.pathExtension.lowercased()),

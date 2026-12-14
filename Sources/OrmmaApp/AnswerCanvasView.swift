@@ -6,6 +6,7 @@ struct AnswerCanvasView: View {
     @Bindable var state: OrmmaAppState
     @FocusState private var isComposerFocused: Bool
     @State private var showWeakMatches = false
+    @State private var showProofDrawer = false
 
     private let contentMaxWidth: CGFloat = 760
 
@@ -27,6 +28,7 @@ struct AnswerCanvasView: View {
         }
         .onChange(of: state.currentAnswer?.id) { _, _ in
             showWeakMatches = false
+            showProofDrawer = false
         }
         .onAppear {
             isComposerFocused = true
@@ -200,9 +202,11 @@ struct AnswerCanvasView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text(
-                                !state.preliminaryHits.isEmpty
-                                    ? "Verifying \(state.preliminaryHits.count) matching sources…"
-                                    : (state.llmConfig.enabled ? "Searching local files and checking local model response…" : "Searching local files…")
+                                !state.streamingPreview.isEmpty
+                                    ? "Verifying quotes against local passages…"
+                                    : (!state.preliminaryHits.isEmpty
+                                        ? "Reading \(state.preliminaryHits.count) matching sources…"
+                                        : "Searching local files…")
                             )
                                 .font(.callout)
                                 .foregroundStyle(OrmmaTheme.inkSecondary)
@@ -319,6 +323,35 @@ struct AnswerCanvasView: View {
                                 .buttonStyle(.borderless)
                                 .foregroundStyle(OrmmaTheme.inkSecondary)
                                 .help("Copy answer with Markdown footnotes (⌘⇧C)")
+
+                                Menu {
+                                    Button("Export Evidence as Markdown…") {
+                                        state.exportEvidenceBundle(asPDF: false)
+                                    }
+                                    Button("Export Evidence as PDF…") {
+                                        state.exportEvidenceBundle(asPDF: true)
+                                    }
+                                } label: {
+                                    Label("Export", systemImage: "square.and.arrow.up")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                .foregroundStyle(OrmmaTheme.inkSecondary)
+                                .help("Export verified question, quotes, file paths, and model digest")
+                            }
+
+                            if state.history.contains(where: { $0.id == answer.id }) {
+                                Button {
+                                    Task { await state.deleteCurrentAnswerFromHistory() }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(OrmmaTheme.inkTertiary)
+                                .help("Delete this question from local history")
+                                .accessibilityLabel("Delete this question")
                             }
                         }
                     }
@@ -326,6 +359,9 @@ struct AnswerCanvasView: View {
                     switch answer.status {
                     case .answered:
                         if case .localLLM = answer.engine {
+                            groundedAnswerCard(answer)
+                            citedSourcesSection(answer, heading: "Cited passages", citations: answer.citations)
+                        } else if case .appleFoundationModels = answer.engine {
                             groundedAnswerCard(answer)
                             citedSourcesSection(answer, heading: "Cited passages", citations: answer.citations)
                         } else {
@@ -456,7 +492,7 @@ struct AnswerCanvasView: View {
                 HStack(spacing: 5) {
                     Image(systemName: warned ? "exclamationmark.triangle" : "checkmark.seal.fill")
                         .font(.caption2)
-                    Text(warned ? "Local model (check citations) · \(countText)" : "Grounded in \(countText)")
+                    Text(warned ? "Local model (check citations) · \(countText)" : "✓ Verified quote · \(countText)")
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                 }
@@ -465,18 +501,31 @@ struct AnswerCanvasView: View {
                 .padding(.vertical, 4)
                 .background(Capsule().fill(warned ? OrmmaTheme.accentSoft : OrmmaTheme.trustGreenSoft))
                 .fixedSize(horizontal: true, vertical: false)
-            } else {
+            } else if case .appleFoundationModels = answer.engine {
                 HStack(spacing: 5) {
-                    Image(systemName: "text.quote")
+                    Image(systemName: "checkmark.seal.fill")
                         .font(.caption2)
-                    Text("Matched in \(countText)")
+                    Text("✓ Verified quote · \(countText)")
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                 }
-                .foregroundStyle(OrmmaTheme.accent)
+                .foregroundStyle(OrmmaTheme.trustGreen)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(Capsule().fill(OrmmaTheme.accentSoft))
+                .background(Capsule().fill(OrmmaTheme.trustGreenSoft))
+                .fixedSize(horizontal: true, vertical: false)
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.caption2)
+                    Text("✓ Verified quote · \(countText)")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(OrmmaTheme.trustGreen)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(OrmmaTheme.trustGreenSoft))
                 .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -589,13 +638,44 @@ struct AnswerCanvasView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack {
-                Text("Press ⌘1 to inspect surrounding context")
+                Button {
+                    showProofDrawer.toggle()
+                } label: {
+                    Label(showProofDrawer ? "Hide proof" : "Show proof", systemImage: showProofDrawer ? "chevron.up" : "checkmark.shield")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(OrmmaTheme.trustGreen)
+
+                Text("· Press ⌘1 for context")
                     .font(.caption)
                     .foregroundStyle(OrmmaTheme.inkTertiary)
                 Spacer()
                 Text(answer.engine.displayName)
                     .font(.caption)
                     .foregroundStyle(OrmmaTheme.inkTertiary)
+            }
+
+            if showProofDrawer {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Verbatim quote verified in source file")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(OrmmaTheme.trustGreen)
+                    Text("“\(citation.quote)”")
+                        .font(OrmmaTheme.quoteProseFont)
+                        .foregroundStyle(OrmmaTheme.inkPrimary)
+                        .textSelection(.enabled)
+                    Text("Source: \((citation.chunk.documentPath as NSString).abbreviatingWithTildeInPath) · \(citation.chunk.locator)")
+                        .font(OrmmaTheme.metaLabelFont)
+                        .foregroundStyle(OrmmaTheme.inkSecondary)
+                        .lineLimit(2)
+                    Text("Model manifest digest: \(BundledModelIntegrity.bundleDigestShort)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(OrmmaTheme.subtleSurface.opacity(0.85)))
             }
         }
         .padding(20)
@@ -764,7 +844,9 @@ struct AnswerCanvasView: View {
                     }
                 }
 
-                Text("Searched \(answer.searchedDocumentCount) \(answer.searchedDocumentCount == 1 ? "document" : "documents") (\(answer.searchedChunkCount) passages) locally on your Mac. Try rephrasing, clearing active sidebar filters, or indexing another folder.")
+                let folderPhrase = "\(state.stats.folderCount) \(state.stats.folderCount == 1 ? "folder" : "folders")"
+                let unreadablePart = state.unreadableCoverageSummary.map { " · \($0)" } ?? ""
+                Text("Searched \(answer.searchedDocumentCount) \(answer.searchedDocumentCount == 1 ? "file" : "files") across \(folderPhrase) (\(answer.searchedChunkCount) passages)\(unreadablePart).")
                     .font(.callout)
                     .foregroundStyle(OrmmaTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -777,12 +859,18 @@ struct AnswerCanvasView: View {
                     }
                     .buttonStyle(.bordered)
 
+                    if state.unreadableCoverageSummary != nil {
+                        Button {
+                            state.showLibraryFilesSheet = true
+                        } label: {
+                            Label("View Index Health…", systemImage: "list.bullet.rectangle")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
                     if state.selectedFolderId != nil || state.selectedKind != nil || !state.focusedDocuments.isEmpty {
                         Button("Clear Filters & Retry") {
-                            state.selectedFolderId = nil
-                            state.selectedKind = nil
-                            state.clearDocumentFocus()
-                            Task { await state.ask(answer.question) }
+                            Task { await state.clearFiltersAndRetry(question: answer.question) }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(OrmmaTheme.accent)
@@ -887,12 +975,26 @@ struct AnswerCanvasView: View {
             }
 
             if state.selectedFolderId != nil || state.selectedKind != nil {
-                Text(state.activeScopeLabel)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(OrmmaTheme.accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(OrmmaTheme.accentSoft))
+                HStack(spacing: 4) {
+                    Text(state.activeScopeLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(OrmmaTheme.accent)
+                        .lineLimit(1)
+                    Button {
+                        state.selectedFolderId = nil
+                        state.selectedKind = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(OrmmaTheme.accent.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear scope filter and search all files")
+                    .accessibilityLabel("Clear scope filter")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(OrmmaTheme.accentSoft))
             }
 
             let isEmpty = state.questionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

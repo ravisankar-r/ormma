@@ -69,6 +69,58 @@ public struct QueryMetadataHints: Sendable, Equatable {
     }
 }
 
+/// Bounded thread-safe cache of folded/stemmed chunk tokens so fusion doesn't re-fold and re-stem
+/// the same chunks on every query (F6).
+private final class FusionChunkTokenCache: @unchecked Sendable {
+    static let shared = FusionChunkTokenCache()
+
+    struct Entry {
+        let charLen: Int
+        let searchableFolded: String
+        let bodyFolded: String
+        let docStems: Set<String>
+        let bodyStems: Set<String>
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int64: Entry] = [:]
+
+    func tokens(for chunk: ChunkRecord) -> Entry {
+        lock.lock()
+        if let hit = entries[chunk.id], hit.charLen == chunk.text.count {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let headerFolded = IndexCryptoStore.foldToken("\(chunk.documentTitle) \(chunk.heading ?? "") \(chunk.documentAuthor ?? "")")
+        let bodyFolded = IndexCryptoStore.foldToken(chunk.text)
+        let searchableFolded = headerFolded.isEmpty ? bodyFolded : "\(headerFolded) \(bodyFolded)"
+        let bodyStems = Set(TextTokenizer.allTokens(from: bodyFolded).map { TextTokenizer.stem($0) })
+        var docStems = bodyStems
+        if !headerFolded.isEmpty {
+            for t in TextTokenizer.allTokens(from: headerFolded) {
+                docStems.insert(TextTokenizer.stem(t))
+            }
+        }
+        let entry = Entry(
+            charLen: chunk.text.count,
+            searchableFolded: searchableFolded,
+            bodyFolded: bodyFolded,
+            docStems: docStems,
+            bodyStems: bodyStems
+        )
+
+        lock.lock()
+        if entries.count >= 512 {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[chunk.id] = entry
+        lock.unlock()
+        return entry
+    }
+}
+
 public struct HybridSearchEngine: Sendable {
     private let database: OrmmaDatabase
     private let embedder: OnDeviceEmbedder
@@ -299,10 +351,9 @@ public struct HybridSearchEngine: Sendable {
             let semRRF = semanticRank[chunkId].map { 1.0 / (rrfK + Double($0)) } ?? 0.0
             let rrfNorm = min(1.0, (ftsRRF + semRRF) * (rrfK / 1.4))
 
-            let searchableCombined = IndexCryptoStore.foldToken(
-                "\(chunk.documentTitle) \(chunk.heading ?? "") \(chunk.documentAuthor ?? "") \(chunk.text)"
-            )
-            let docTokens = Set(TextTokenizer.allTokens(from: searchableCombined).map { TextTokenizer.stem($0) })
+            let cached = FusionChunkTokenCache.shared.tokens(for: chunk)
+            let searchableCombined = cached.searchableFolded
+            let docTokens = cached.docStems
 
             var matchedTerms: [String] = []
             for rawTerm in contentTerms {
@@ -327,8 +378,8 @@ public struct HybridSearchEngine: Sendable {
             }
 
             // Emphasize body-text stem matches over title-only matches so exact page/cue/section locators rank #1.
-            let bodyFolded = IndexCryptoStore.foldToken(chunk.text)
-            let bodyStems = Set(TextTokenizer.allTokens(from: bodyFolded).map { TextTokenizer.stem($0) })
+            let bodyFolded = cached.bodyFolded
+            let bodyStems = cached.bodyStems
             let bodyMatchedStems = uniqueStems.filter { bodyStems.contains($0) || bodyFolded.contains($0) }.count
             let bodyBonus = uniqueStems.isEmpty ? 0.0 : 0.22 * (Double(bodyMatchedStems) / Double(uniqueStems.count))
 

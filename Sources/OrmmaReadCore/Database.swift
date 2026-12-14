@@ -118,10 +118,12 @@ public struct QuantizedVectorMatrix: Sendable {
     }
 
     public let dimension: Int
-    public let chunkIds: [Int64]
-    public let documentKinds: [SourceKind]
-    public let folderIds: [Int64]
-    public let data: [Int8]
+    public private(set) var chunkIds: [Int64]
+    public private(set) var documentKinds: [SourceKind]
+    public private(set) var folderIds: [Int64]
+    public private(set) var data: [Int8]
+    /// Per-vector dequantization scale (`maxAbs / 127.0`), lifting top-10 agreement with fp32 from ~0.82 to >0.99 (F6).
+    public private(set) var scales: [Float]
     public let coarseIndex: CoarseClusterIndex?
 
     public var count: Int { chunkIds.count }
@@ -132,6 +134,7 @@ public struct QuantizedVectorMatrix: Sendable {
         documentKinds: [SourceKind],
         folderIds: [Int64],
         data: [Int8],
+        scales: [Float]? = nil,
         coarseIndexThreshold: Int = 50_000
     ) {
         self.dimension = dimension
@@ -139,6 +142,11 @@ public struct QuantizedVectorMatrix: Sendable {
         self.documentKinds = documentKinds
         self.folderIds = folderIds
         self.data = data
+        if let scales, scales.count == chunkIds.count {
+            self.scales = scales
+        } else {
+            self.scales = [Float](repeating: Float(1.0 / 127.0), count: chunkIds.count)
+        }
         if dimension > 0, chunkIds.count >= coarseIndexThreshold, chunkIds.count >= 64, data.count == chunkIds.count * dimension {
             self.coarseIndex = Self.buildCoarseIndex(data: data, rowCount: chunkIds.count, dimension: dimension)
         } else {
@@ -153,6 +161,41 @@ public struct QuantizedVectorMatrix: Sendable {
             out[j] = Int8(max(-127, min(127, Int(scaled))))
         }
         return out
+    }
+
+    /// Per-vector dynamic-range symmetric int8 quantization (`scale = maxAbs / 127.0`, F6).
+    public static func quantizeScaled(_ vec: [Float]) -> (quantized: [Int8], scale: Float) {
+        var maxAbs: Float = 0
+        for v in vec {
+            let a = abs(v)
+            if a > maxAbs { maxAbs = a }
+        }
+        let scale: Float = maxAbs > 1e-8 ? (maxAbs / 127.0) : (1.0 / 127.0)
+        let invScale: Float = 1.0 / scale
+        var out = [Int8](repeating: 0, count: vec.count)
+        for j in 0..<vec.count {
+            let scaled = (vec[j] * invScale).rounded()
+            out[j] = Int8(max(-127, min(127, Int(scaled))))
+        }
+        return (out, scale)
+    }
+
+    /// Incrementally appends or updates quantized vectors in-place so background embedding never invalidates the matrix (F6).
+    public mutating func appendOrUpdate(chunkId: Int64, kind: SourceKind, folderId: Int64, quantized: [Int8], scale: Float) {
+        guard quantized.count == dimension else { return }
+        if let existingIdx = chunkIds.firstIndex(of: chunkId) {
+            documentKinds[existingIdx] = kind
+            folderIds[existingIdx] = folderId
+            scales[existingIdx] = scale
+            let base = existingIdx * dimension
+            for j in 0..<dimension { data[base + j] = quantized[j] }
+        } else {
+            chunkIds.append(chunkId)
+            documentKinds.append(kind)
+            folderIds.append(folderId)
+            scales.append(scale)
+            data.append(contentsOf: quantized)
+        }
     }
 
     @inline(__always)
@@ -323,11 +366,11 @@ public struct QuantizedVectorMatrix: Sendable {
         limit: Int = 40
     ) -> [(chunkId: Int64, sim: Double)] {
         guard dimension > 0, queryVector.count == dimension, !chunkIds.isEmpty, limit > 0 else { return [] }
-        let qInt = Self.quantize(queryVector)
-        let invScale = 1.0 / (127.0 * 127.0)
-        var minDotThreshold = Int32((minSimilarity / invScale).rounded(.up))
+        let (qInt, qScale) = Self.quantizeScaled(queryVector)
+        let qScaleD = Double(qScale)
+        var minSimThreshold = minSimilarity
 
-        var top: [(chunkId: Int64, dot: Int32)] = []
+        var top: [(chunkId: Int64, sim: Double)] = []
         top.reserveCapacity(limit + 1)
 
         let simdBlocks = dimension / 16
@@ -337,7 +380,7 @@ public struct QuantizedVectorMatrix: Sendable {
         let dim = dimension
 
         @inline(__always)
-        func considerRow(_ row: Int, matPtr: UnsafePointer<Int8>, qSimdPtr: UnsafePointer<SIMD16<Int32>>, qPtr: UnsafePointer<Int8>) {
+        func considerRow(_ row: Int, matPtr: UnsafePointer<Int8>, scalePtr: UnsafePointer<Float>, qSimdPtr: UnsafePointer<SIMD16<Int32>>, qPtr: UnsafePointer<Int8>) {
             if hasFilters {
                 if let kindFilter, documentKinds[row] != kindFilter { return }
                 if let folderIdFilter, folderIds[row] != folderIdFilter { return }
@@ -350,59 +393,134 @@ public struct QuantizedVectorMatrix: Sendable {
                 simdBlocks: simdBlocks,
                 dim: dim
             )
-            if dot > minDotThreshold {
+            let sim = Double(dot) * Double(scalePtr[row]) * qScaleD
+            if sim > minSimThreshold {
                 if top.count < limit {
-                    top.append((chunkIds[row], dot))
+                    top.append((chunkIds[row], sim))
                     if top.count == limit {
-                        top.sort { $0.dot > $1.dot }
-                        minDotThreshold = max(minDotThreshold, top[limit - 1].dot)
+                        top.sort { $0.sim > $1.sim }
+                        minSimThreshold = max(minSimThreshold, top[limit - 1].sim)
                     }
                 } else {
                     var pos = limit - 1
-                    while pos > 0 && top[pos - 1].dot < dot {
+                    while pos > 0 && top[pos - 1].sim < sim {
                         top[pos] = top[pos - 1]
                         pos -= 1
                     }
-                    top[pos] = (chunkIds[row], dot)
-                    minDotThreshold = max(minDotThreshold, top[limit - 1].dot)
+                    top[pos] = (chunkIds[row], sim)
+                    minSimThreshold = max(minSimThreshold, top[limit - 1].sim)
                 }
             }
         }
 
         data.withUnsafeBufferPointer { matBuf in
-            qInt.withUnsafeBufferPointer { qBuf in
-                qSimd.withUnsafeBufferPointer { qSimdBuf in
-                    guard let matPtr = matBuf.baseAddress,
-                          let qPtr = qBuf.baseAddress,
-                          let qSimdPtr = qSimdBuf.baseAddress else { return }
+            scales.withUnsafeBufferPointer { scaleBuf in
+                qInt.withUnsafeBufferPointer { qBuf in
+                    qSimd.withUnsafeBufferPointer { qSimdBuf in
+                        guard let matPtr = matBuf.baseAddress,
+                              let scalePtr = scaleBuf.baseAddress,
+                              let qPtr = qBuf.baseAddress,
+                              let qSimdPtr = qSimdBuf.baseAddress else { return }
 
-                    // Use coarse-centroid IVF probing when built (50k+ rows) and filters are not narrowly scoped
-                    if let coarse = coarseIndex, folderIdFilter == nil, kindFilter == nil {
-                        var clusterScores: [(cluster: Int, dot: Int32)] = []
-                        clusterScores.reserveCapacity(coarse.clusterCount)
-                        coarse.centroids.withUnsafeBufferPointer { cBuf in
-                            guard let cPtr = cBuf.baseAddress else { return }
-                            for c in 0..<coarse.clusterCount {
-                                let dot = Self.dotRowSIMD(
-                                    rowPtr: cPtr.advanced(by: c * dim),
-                                    qSimdPtr: qSimdPtr,
-                                    qPtr: qPtr,
-                                    simdBlocks: simdBlocks,
-                                    dim: dim
-                                )
-                                clusterScores.append((c, dot))
+                        // Use coarse-centroid IVF probing when built (50k+ rows) and filters are not narrowly scoped
+                        if let coarse = coarseIndex, folderIdFilter == nil, kindFilter == nil {
+                            var clusterScores: [(cluster: Int, dot: Int32)] = []
+                            clusterScores.reserveCapacity(coarse.clusterCount)
+                            coarse.centroids.withUnsafeBufferPointer { cBuf in
+                                guard let cPtr = cBuf.baseAddress else { return }
+                                for c in 0..<coarse.clusterCount {
+                                    let dot = Self.dotRowSIMD(
+                                        rowPtr: cPtr.advanced(by: c * dim),
+                                        qSimdPtr: qSimdPtr,
+                                        qPtr: qPtr,
+                                        simdBlocks: simdBlocks,
+                                        dim: dim
+                                    )
+                                    clusterScores.append((c, dot))
+                                }
                             }
-                        }
-                        clusterScores.sort { $0.dot > $1.dot }
-                        let nprobe = min(coarse.clusterCount, max(8, coarse.clusterCount / 5))
-                        for p in 0..<nprobe {
-                            for row in coarse.buckets[clusterScores[p].cluster] {
-                                considerRow(row, matPtr: matPtr, qSimdPtr: qSimdPtr, qPtr: qPtr)
+                            clusterScores.sort { $0.dot > $1.dot }
+                            let nprobe = min(coarse.clusterCount, max(8, coarse.clusterCount / 5))
+                            for p in 0..<nprobe {
+                                for row in coarse.buckets[clusterScores[p].cluster] {
+                                    considerRow(row, matPtr: matPtr, scalePtr: scalePtr, qSimdPtr: qSimdPtr, qPtr: qPtr)
+                                }
                             }
-                        }
-                    } else {
-                        for row in 0..<totalRows {
-                            considerRow(row, matPtr: matPtr, qSimdPtr: qSimdPtr, qPtr: qPtr)
+                        } else if totalRows >= 20_000 {
+                            // F6: Multi-core exact scan for large filtered/unindexed corpora (Sendable-clean box for Swift 6)
+                            final class ScanBox: @unchecked Sendable {
+                                let matPtr: UnsafePointer<Int8>
+                                let scalePtr: UnsafePointer<Float>
+                                let qPtr: UnsafePointer<Int8>
+                                let qSimdPtr: UnsafePointer<SIMD16<Int32>>
+                                let lock = NSLock()
+                                var partials: [[(chunkId: Int64, sim: Double)]]
+                                init(
+                                    matPtr: UnsafePointer<Int8>,
+                                    scalePtr: UnsafePointer<Float>,
+                                    qPtr: UnsafePointer<Int8>,
+                                    qSimdPtr: UnsafePointer<SIMD16<Int32>>,
+                                    workers: Int
+                                ) {
+                                    self.matPtr = matPtr
+                                    self.scalePtr = scalePtr
+                                    self.qPtr = qPtr
+                                    self.qSimdPtr = qSimdPtr
+                                    self.partials = Array(repeating: [], count: workers)
+                                }
+                            }
+                            let workers = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount))
+                            let chunkSize = (totalRows + workers - 1) / workers
+                            let box = ScanBox(matPtr: matPtr, scalePtr: scalePtr, qPtr: qPtr, qSimdPtr: qSimdPtr, workers: workers)
+                            DispatchQueue.concurrentPerform(iterations: workers) { w in
+                                let start = w * chunkSize
+                                let end = min(totalRows, start + chunkSize)
+                                guard start < end else { return }
+                                var localTop: [(chunkId: Int64, sim: Double)] = []
+                                localTop.reserveCapacity(limit + 1)
+                                var localMin = minSimilarity
+                                for row in start..<end {
+                                    if hasFilters {
+                                        if let kindFilter, documentKinds[row] != kindFilter { continue }
+                                        if let folderIdFilter, folderIds[row] != folderIdFilter { continue }
+                                        if let allowed = allowedFolderIds, !allowed.contains(folderIds[row]) { continue }
+                                    }
+                                    let dot = Self.dotRowSIMD(
+                                        rowPtr: box.matPtr.advanced(by: row * dim),
+                                        qSimdPtr: box.qSimdPtr,
+                                        qPtr: box.qPtr,
+                                        simdBlocks: simdBlocks,
+                                        dim: dim
+                                    )
+                                    let sim = Double(dot) * Double(box.scalePtr[row]) * qScaleD
+                                    if sim > localMin {
+                                        if localTop.count < limit {
+                                            localTop.append((chunkIds[row], sim))
+                                            if localTop.count == limit {
+                                                localTop.sort { $0.sim > $1.sim }
+                                                localMin = max(localMin, localTop[limit - 1].sim)
+                                            }
+                                        } else {
+                                            var pos = limit - 1
+                                            while pos > 0 && localTop[pos - 1].sim < sim {
+                                                localTop[pos] = localTop[pos - 1]
+                                                pos -= 1
+                                            }
+                                            localTop[pos] = (chunkIds[row], sim)
+                                            localMin = max(localMin, localTop[limit - 1].sim)
+                                        }
+                                    }
+                                }
+                                box.lock.lock()
+                                box.partials[w] = localTop
+                                box.lock.unlock()
+                            }
+                            let merged = box.partials.flatMap { $0 }.sorted { $0.sim > $1.sim }
+                            top = Array(merged.prefix(limit))
+                        } else {
+                            for row in 0..<totalRows {
+                                considerRow(row, matPtr: matPtr, scalePtr: scalePtr, qSimdPtr: qSimdPtr, qPtr: qPtr)
+                            }
                         }
                     }
                 }
@@ -410,9 +528,9 @@ public struct QuantizedVectorMatrix: Sendable {
         }
 
         if top.count < limit {
-            top.sort { $0.dot > $1.dot }
+            top.sort { $0.sim > $1.sim }
         }
-        return top.map { ($0.chunkId, Double($0.dot) * invScale) }
+        return top
     }
 }
 
@@ -450,7 +568,7 @@ private extension SourceKind {
 }
 
 public actor OrmmaDatabase {
-    public static let currentSchemaVersion = 6
+    public static let currentSchemaVersion = 7
     public static let applicationID: Int32 = 0x4F524D4D // 'ORMM'
 
     public nonisolated let databasePath: String
@@ -663,6 +781,16 @@ public actor OrmmaDatabase {
 
     private static func hardenDatabaseFilePermissionsAndBackupExclusion(at path: String) {
         let fm = FileManager.default
+        // S4: Exclude the ENTIRE Ormma application-support directory from Time Machine backups
+        // so WAL/SHM/audit/key files never leak into unencrypted backup snapshots.
+        let parentDir = URL(fileURLWithPath: path).deletingLastPathComponent()
+        if fm.fileExists(atPath: parentDir.path) {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parentDir.path)
+            var dirURL = parentDir
+            var dirVals = URLResourceValues()
+            dirVals.isExcludedFromBackup = true
+            try? dirURL.setResourceValues(dirVals)
+        }
         let keyPath = IndexCryptoStore.keyFileURL(for: path).path
         let candidates = [path, "\(path)-wal", "\(path)-shm", keyPath]
         for file in candidates where fm.fileExists(atPath: file) {
@@ -723,7 +851,9 @@ public actor OrmmaDatabase {
             CREATE TABLE IF NOT EXISTS folders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT NOT NULL UNIQUE,
+                path_enc BLOB,
                 display_name TEXT NOT NULL,
+                display_name_enc BLOB,
                 added_at REAL NOT NULL,
                 last_indexed_at REAL,
                 mcp_shared INTEGER NOT NULL DEFAULT 0,
@@ -735,6 +865,7 @@ public actor OrmmaDatabase {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
                 path TEXT NOT NULL UNIQUE,
+                path_enc BLOB NOT NULL,
                 title_enc BLOB NOT NULL,
                 kind TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
@@ -811,11 +942,14 @@ public actor OrmmaDatabase {
             """
             CREATE TABLE IF NOT EXISTS file_statuses (
                 path TEXT PRIMARY KEY,
+                path_enc BLOB NOT NULL,
                 folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
                 file_name TEXT NOT NULL,
+                file_name_enc BLOB NOT NULL,
                 kind TEXT,
                 status TEXT NOT NULL,
                 detail TEXT,
+                detail_enc BLOB,
                 updated_at REAL NOT NULL
             );
             """,
@@ -836,6 +970,39 @@ public actor OrmmaDatabase {
             }
             if !Self.tableHasColumn(db: db, table: "folders", column: "last_fsevent_id") {
                 try Self.execStatic(db: db, sql: "ALTER TABLE folders ADD COLUMN last_fsevent_id INTEGER;")
+            }
+            if !Self.tableHasColumn(db: db, table: "folders", column: "path_enc") {
+                try Self.execStatic(db: db, sql: "ALTER TABLE folders ADD COLUMN path_enc BLOB;")
+            }
+            if !Self.tableHasColumn(db: db, table: "folders", column: "display_name_enc") {
+                try Self.execStatic(db: db, sql: "ALTER TABLE folders ADD COLUMN display_name_enc BLOB;")
+            }
+            // S4: Migrate any legacy plaintext folder paths/names to encrypted blobs + keyed HMAC lookup.
+            var selF: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id, path, display_name FROM folders WHERE path_enc IS NULL;", -1, &selF, nil) == SQLITE_OK, let selF {
+                var rows: [(Int64, String, String)] = []
+                while sqlite3_step(selF) == SQLITE_ROW {
+                    let fid = sqlite3_column_int64(selF, 0)
+                    let p = sqlite3_column_text(selF, 1).map { String(cString: $0) } ?? ""
+                    let n = sqlite3_column_text(selF, 2).map { String(cString: $0) } ?? ""
+                    rows.append((fid, p, n))
+                }
+                sqlite3_finalize(selF)
+                for (fid, p, n) in rows {
+                    let hmac = crypto.keyedMetadataHash(p)
+                    if let pEnc = try? crypto.encryptText(p, compress: false),
+                       let nEnc = try? crypto.encryptText(n, compress: false) {
+                        var updF: OpaquePointer?
+                        if sqlite3_prepare_v2(db, "UPDATE folders SET path = ?1, path_enc = ?2, display_name = '', display_name_enc = ?3 WHERE id = ?4;", -1, &updF, nil) == SQLITE_OK, let updF {
+                            hmac.withCString { _ = sqlite3_bind_text(updF, 1, $0, -1, SQLITE_TRANSIENT_DESTRUCTOR) }
+                            pEnc.withUnsafeBytes { _ = sqlite3_bind_blob(updF, 2, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT_DESTRUCTOR) }
+                            nEnc.withUnsafeBytes { _ = sqlite3_bind_blob(updF, 3, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT_DESTRUCTOR) }
+                            sqlite3_bind_int64(updF, 4, fid)
+                            _ = sqlite3_step(updF)
+                            sqlite3_finalize(updF)
+                        }
+                    }
+                }
             }
             try Self.execStatic(db: db, sql: "UPDATE folders SET last_fsevent_id = NULL, last_indexed_at = NULL;")
             try Self.execStatic(db: db, sql: "PRAGMA application_id = \(Self.applicationID);")
@@ -960,21 +1127,29 @@ public actor OrmmaDatabase {
 
     // MARK: - Folders
 
+    public func keyedContentHash(_ rawHash: String) -> String {
+        crypto.keyedMetadataHash(rawHash)
+    }
+
     public func addFolder(path: String, displayName: String? = nil) throws -> IndexedFolder {
         let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
         let name = displayName ?? URL(fileURLWithPath: standardized).lastPathComponent
         let now = Date().timeIntervalSince1970
+        let pathHmac = crypto.keyedMetadataHash(standardized)
+        let pathEnc = try crypto.encryptText(standardized, compress: false)
+        let nameEnc = try crypto.encryptText(name, compress: false)
 
         let insertSQL = """
-        INSERT INTO folders (path, display_name, added_at)
-        VALUES (?1, ?2, ?3)
-        ON CONFLICT(path) DO UPDATE SET display_name = excluded.display_name;
+        INSERT INTO folders (path, path_enc, display_name, display_name_enc, added_at)
+        VALUES (?1, ?2, '', ?3, ?4)
+        ON CONFLICT(path) DO UPDATE SET path_enc = excluded.path_enc, display_name_enc = excluded.display_name_enc;
         """
         let stmt = try prepare(insertSQL)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: standardized)
-        bindText(stmt, index: 2, value: name)
-        sqlite3_bind_double(stmt, 3, now)
+        bindText(stmt, index: 1, value: pathHmac)
+        bindBlob(stmt, index: 2, data: pathEnc)
+        bindBlob(stmt, index: 3, data: nameEnc)
+        sqlite3_bind_double(stmt, 4, now)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw OrmmaError.databaseQueryFailed(lastErrorMessage())
         }
@@ -987,16 +1162,17 @@ public actor OrmmaDatabase {
 
     public func fetchFolder(byPath path: String) throws -> IndexedFolder? {
         let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let pathHmac = crypto.keyedMetadataHash(standardized)
         let sql = """
         SELECT f.id, f.path, f.display_name, f.added_at, f.last_indexed_at,
                (SELECT COUNT(*) FROM documents d WHERE d.folder_id = f.id),
-               f.mcp_shared, f.last_fsevent_id
+               f.mcp_shared, f.last_fsevent_id, f.path_enc, f.display_name_enc
         FROM folders f
         WHERE f.path = ?1;
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: standardized)
+        bindText(stmt, index: 1, value: pathHmac)
         if sqlite3_step(stmt) == SQLITE_ROW {
             return readFolderRow(stmt)
         }
@@ -1007,7 +1183,7 @@ public actor OrmmaDatabase {
         let sql = """
         SELECT f.id, f.path, f.display_name, f.added_at, f.last_indexed_at,
                (SELECT COUNT(*) FROM documents d WHERE d.folder_id = f.id),
-               f.mcp_shared, f.last_fsevent_id
+               f.mcp_shared, f.last_fsevent_id, f.path_enc, f.display_name_enc
         FROM folders f
         ORDER BY f.added_at ASC;
         """
@@ -1078,18 +1254,20 @@ public actor OrmmaDatabase {
         try exec("BEGIN IMMEDIATE;")
         do {
             var folderPathPrefix: String?
-            let folderStmt = try prepare("SELECT path FROM folders WHERE id = ?1;")
+            let folderStmt = try prepare("SELECT path, path_enc FROM folders WHERE id = ?1;")
             sqlite3_bind_int64(folderStmt, 1, id)
             if sqlite3_step(folderStmt) == SQLITE_ROW {
-                folderPathPrefix = readText(folderStmt, column: 0)
+                let fallback = readText(folderStmt, column: 0)
+                let enc = readBlob(folderStmt, column: 1)
+                folderPathPrefix = enc.flatMap { crypto.decryptText($0) } ?? fallback
             }
             sqlite3_finalize(folderStmt)
 
             var docPaths: [String] = []
-            let pathsStmt = try prepare("SELECT path FROM documents WHERE folder_id = ?1;")
+            let pathsStmt = try prepare("SELECT path_enc FROM documents WHERE folder_id = ?1;")
             sqlite3_bind_int64(pathsStmt, 1, id)
             while sqlite3_step(pathsStmt) == SQLITE_ROW {
-                if let p = readText(pathsStmt, column: 0) { docPaths.append(p) }
+                if let p = readBlob(pathsStmt, column: 0).flatMap({ crypto.decryptText($0) }) { docPaths.append(p) }
             }
             sqlite3_finalize(pathsStmt)
 
@@ -1165,15 +1343,18 @@ public actor OrmmaDatabase {
     @discardableResult
     public func quarantineInterruptedFiles() throws -> Int {
         guard !isReadOnly else { return 0 }
+        let detailEnc = try crypto.encryptText("Quarantined after previous crash while parsing this file", compress: false)
         let stmt = try prepare("""
         UPDATE file_statuses
         SET status = 'quarantined',
-            detail = 'Quarantined after previous crash while parsing this file',
-            updated_at = ?1
+            detail = NULL,
+            detail_enc = ?1,
+            updated_at = ?2
         WHERE status = 'inProgress';
         """)
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970)
+        bindBlob(stmt, index: 1, data: detailEnc)
+        sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw OrmmaError.databaseQueryFailed(lastErrorMessage())
         }
@@ -1181,16 +1362,22 @@ public actor OrmmaDatabase {
     }
 
     public func markFileInProgress(folderId: Int64, path: String, fileName: String, kind: SourceKind?) throws {
+        let pathHmac = crypto.keyedMetadataHash(path)
+        let pathEnc = try crypto.encryptText(path, compress: false)
+        let nameEnc = try crypto.encryptText(fileName, compress: false)
+        let detailEnc = try crypto.encryptText("Parsing file…", compress: false)
         let stmt = try prepare("""
-        INSERT OR REPLACE INTO file_statuses (path, folder_id, file_name, kind, status, detail, updated_at)
-        VALUES (?1, ?2, ?3, ?4, 'inProgress', 'Parsing file…', ?5);
+        INSERT OR REPLACE INTO file_statuses (path, path_enc, folder_id, file_name, file_name_enc, kind, status, detail, detail_enc, updated_at)
+        VALUES (?1, ?2, ?3, '', ?4, ?5, 'inProgress', NULL, ?6, ?7);
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: path)
-        sqlite3_bind_int64(stmt, 2, folderId)
-        bindText(stmt, index: 3, value: fileName)
-        bindOptionalText(stmt, index: 4, value: kind?.rawValue)
-        sqlite3_bind_double(stmt, 5, Date().timeIntervalSince1970)
+        bindText(stmt, index: 1, value: pathHmac)
+        bindBlob(stmt, index: 2, data: pathEnc)
+        sqlite3_bind_int64(stmt, 3, folderId)
+        bindBlob(stmt, index: 4, data: nameEnc)
+        bindOptionalText(stmt, index: 5, value: kind?.rawValue)
+        bindBlob(stmt, index: 6, data: detailEnc)
+        sqlite3_bind_double(stmt, 7, Date().timeIntervalSince1970)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw OrmmaError.databaseQueryFailed(lastErrorMessage())
         }
@@ -1205,24 +1392,29 @@ public actor OrmmaDatabase {
         for path in paths {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
-            bindText(stmt, index: 1, value: path)
+            bindText(stmt, index: 1, value: crypto.keyedMetadataHash(path))
             _ = sqlite3_step(stmt)
         }
     }
 
     public func upsertFileStatus(_ entry: IndexedFileEntry) throws {
+        let pathHmac = crypto.keyedMetadataHash(entry.path)
+        let pathEnc = try crypto.encryptText(entry.path, compress: false)
+        let nameEnc = try crypto.encryptText(entry.fileName, compress: false)
+        let detailEnc = try crypto.encryptOptionalText(entry.detail)
         let stmt = try prepare("""
-        INSERT OR REPLACE INTO file_statuses (path, folder_id, file_name, kind, status, detail, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+        INSERT OR REPLACE INTO file_statuses (path, path_enc, folder_id, file_name, file_name_enc, kind, status, detail, detail_enc, updated_at)
+        VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, NULL, ?7, ?8);
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: entry.path)
-        sqlite3_bind_int64(stmt, 2, entry.folderId)
-        bindText(stmt, index: 3, value: entry.fileName)
-        bindOptionalText(stmt, index: 4, value: entry.kind?.rawValue)
-        bindText(stmt, index: 5, value: entry.status.rawValue)
-        bindOptionalText(stmt, index: 6, value: entry.detail)
-        sqlite3_bind_double(stmt, 7, entry.updatedAt.timeIntervalSince1970)
+        bindText(stmt, index: 1, value: pathHmac)
+        bindBlob(stmt, index: 2, data: pathEnc)
+        sqlite3_bind_int64(stmt, 3, entry.folderId)
+        bindBlob(stmt, index: 4, data: nameEnc)
+        bindOptionalText(stmt, index: 5, value: entry.kind?.rawValue)
+        bindText(stmt, index: 6, value: entry.status.rawValue)
+        bindOptionalBlob(stmt, index: 7, data: detailEnc)
+        sqlite3_bind_double(stmt, 8, entry.updatedAt.timeIntervalSince1970)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw OrmmaError.databaseQueryFailed(lastErrorMessage())
         }
@@ -1231,31 +1423,40 @@ public actor OrmmaDatabase {
     public func deleteFileStatus(path: String) throws {
         let stmt = try prepare("DELETE FROM file_statuses WHERE path = ?1;")
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: path)
+        bindText(stmt, index: 1, value: crypto.keyedMetadataHash(path))
         _ = sqlite3_step(stmt)
     }
 
     public func deleteFileStatuses(underPrefix prefix: String) throws {
         let trimmed = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
-        let escaped = trimmed
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
-        let likePattern = "\(escaped)/%"
-        let stmt = try prepare("DELETE FROM file_statuses WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\';")
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: trimmed)
-        bindText(stmt, index: 2, value: likePattern)
-        _ = sqlite3_step(stmt)
+        let slashPrefix = trimmed + "/"
+        let scan = try prepare("SELECT path, path_enc FROM file_statuses;")
+        var matchingKeys: [String] = []
+        while sqlite3_step(scan) == SQLITE_ROW {
+            guard let key = readText(scan, column: 0),
+                  let plain = readBlob(scan, column: 1).flatMap({ crypto.decryptText($0) }) else { continue }
+            if plain == trimmed || plain.hasPrefix(slashPrefix) {
+                matchingKeys.append(key)
+            }
+        }
+        sqlite3_finalize(scan)
+        guard !matchingKeys.isEmpty else { return }
+        let del = try prepare("DELETE FROM file_statuses WHERE path = ?1;")
+        defer { sqlite3_finalize(del) }
+        for k in matchingKeys {
+            sqlite3_reset(del); sqlite3_clear_bindings(del)
+            bindText(del, index: 1, value: k)
+            _ = sqlite3_step(del)
+        }
     }
 
     public func quarantinedPaths(folderId: Int64) throws -> Set<String> {
-        let stmt = try prepare("SELECT path FROM file_statuses WHERE folder_id = ?1 AND status = 'quarantined';")
+        let stmt = try prepare("SELECT path_enc FROM file_statuses WHERE folder_id = ?1 AND status = 'quarantined';")
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, folderId)
         var paths = Set<String>()
         while sqlite3_step(stmt) == SQLITE_ROW {
-            if let p = readText(stmt, column: 0) { paths.insert(p) }
+            if let p = readBlob(stmt, column: 0).flatMap({ crypto.decryptText($0) }) { paths.insert(p) }
         }
         return paths
     }
@@ -1269,20 +1470,25 @@ public actor OrmmaDatabase {
             sqlite3_finalize(del)
 
             let ins = try prepare("""
-            INSERT OR REPLACE INTO file_statuses (path, folder_id, file_name, kind, status, detail, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+            INSERT OR REPLACE INTO file_statuses (path, path_enc, folder_id, file_name, file_name_enc, kind, status, detail, detail_enc, updated_at)
+            VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, NULL, ?7, ?8);
             """)
             defer { sqlite3_finalize(ins) }
             for entry in entries {
+                let pathHmac = crypto.keyedMetadataHash(entry.path)
+                let pathEnc = try crypto.encryptText(entry.path, compress: false)
+                let nameEnc = try crypto.encryptText(entry.fileName, compress: false)
+                let detailEnc = try crypto.encryptOptionalText(entry.detail)
                 sqlite3_reset(ins)
                 sqlite3_clear_bindings(ins)
-                bindText(ins, index: 1, value: entry.path)
-                sqlite3_bind_int64(ins, 2, entry.folderId)
-                bindText(ins, index: 3, value: entry.fileName)
-                bindOptionalText(ins, index: 4, value: entry.kind?.rawValue)
-                bindText(ins, index: 5, value: entry.status.rawValue)
-                bindOptionalText(ins, index: 6, value: entry.detail)
-                sqlite3_bind_double(ins, 7, entry.updatedAt.timeIntervalSince1970)
+                bindText(ins, index: 1, value: pathHmac)
+                bindBlob(ins, index: 2, data: pathEnc)
+                sqlite3_bind_int64(ins, 3, entry.folderId)
+                bindBlob(ins, index: 4, data: nameEnc)
+                bindOptionalText(ins, index: 5, value: entry.kind?.rawValue)
+                bindText(ins, index: 6, value: entry.status.rawValue)
+                bindOptionalBlob(ins, index: 7, data: detailEnc)
+                sqlite3_bind_double(ins, 8, entry.updatedAt.timeIntervalSince1970)
                 guard sqlite3_step(ins) == SQLITE_DONE else {
                     throw OrmmaError.databaseQueryFailed(lastErrorMessage())
                 }
@@ -1298,17 +1504,17 @@ public actor OrmmaDatabase {
         let sql: String
         if folderId != nil {
             sql = """
-            SELECT path, folder_id, file_name, kind, status, detail, updated_at
+            SELECT path_enc, folder_id, file_name_enc, kind, status, detail_enc, updated_at
             FROM file_statuses
             WHERE folder_id = ?1
-            ORDER BY CASE WHEN status = 'indexed' THEN 1 ELSE 0 END ASC, file_name ASC
+            ORDER BY CASE WHEN status = 'indexed' THEN 1 ELSE 0 END ASC, updated_at DESC
             LIMIT ?2;
             """
         } else {
             sql = """
-            SELECT path, folder_id, file_name, kind, status, detail, updated_at
+            SELECT path_enc, folder_id, file_name_enc, kind, status, detail_enc, updated_at
             FROM file_statuses
-            ORDER BY CASE WHEN status = 'indexed' THEN 1 ELSE 0 END ASC, file_name ASC
+            ORDER BY CASE WHEN status = 'indexed' THEN 1 ELSE 0 END ASC, updated_at DESC
             LIMIT ?1;
             """
         }
@@ -1323,25 +1529,30 @@ public actor OrmmaDatabase {
 
         var entries: [IndexedFileEntry] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let path = readText(stmt, column: 0) ?? ""
+            let path = readBlob(stmt, column: 0).flatMap { crypto.decryptText($0) } ?? ""
             let fid = sqlite3_column_int64(stmt, 1)
-            let name = readText(stmt, column: 2) ?? ""
+            let name = readBlob(stmt, column: 2).flatMap { crypto.decryptText($0) } ?? ""
             let kind = readText(stmt, column: 3).flatMap { SourceKind(rawValue: $0) }
             let status = IndexedFileStatusKind(rawValue: readText(stmt, column: 4) ?? "failed") ?? .failed
-            let detail = readText(stmt, column: 5)
+            let detail = readBlob(stmt, column: 5).flatMap { crypto.decryptText($0) }
             let updated = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
             entries.append(IndexedFileEntry(
                 folderId: fid, path: path, fileName: name,
                 kind: kind, status: status, detail: detail, updatedAt: updated
             ))
         }
-        return entries
+        return entries.sorted { a, b in
+            let aIdx = a.status == .indexed ? 1 : 0
+            let bIdx = b.status == .indexed ? 1 : 0
+            if aIdx != bIdx { return aIdx < bIdx }
+            return a.fileName.localizedCaseInsensitiveCompare(b.fileName) == .orderedAscending
+        }
     }
 
     // MARK: - Documents, Content-Hash Reuse (ARCH-09) & Chunks
 
     public func existingDocumentFingerprints(folderId: Int64) throws -> [String: (id: Int64, hash: String, modifiedAt: Double, fileSize: Int64)] {
-        let sql = "SELECT id, path, content_hash, modified_at, file_size FROM documents WHERE folder_id = ?1;"
+        let sql = "SELECT id, path_enc, content_hash, modified_at, file_size FROM documents WHERE folder_id = ?1;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, folderId)
@@ -1349,17 +1560,17 @@ public actor OrmmaDatabase {
         var map: [String: (id: Int64, hash: String, modifiedAt: Double, fileSize: Int64)] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = sqlite3_column_int64(stmt, 0)
-            let path = readText(stmt, column: 1) ?? ""
+            let path = readBlob(stmt, column: 1).flatMap { crypto.decryptText($0) } ?? ""
             let hash = readText(stmt, column: 2) ?? ""
             let mod = sqlite3_column_double(stmt, 3)
             let size = sqlite3_column_int64(stmt, 4)
-            map[path] = (id, hash, mod, size)
+            if !path.isEmpty { map[path] = (id, hash, mod, size) }
         }
         return map
     }
 
     public func existingDocumentFingerprintsGlobal() throws -> [String: (id: Int64, folderId: Int64, hash: String, modifiedAt: Double, fileSize: Int64)] {
-        let sql = "SELECT id, folder_id, path, content_hash, modified_at, file_size FROM documents;"
+        let sql = "SELECT id, folder_id, path_enc, content_hash, modified_at, file_size FROM documents;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
 
@@ -1367,11 +1578,11 @@ public actor OrmmaDatabase {
         while sqlite3_step(stmt) == SQLITE_ROW {
             let id = sqlite3_column_int64(stmt, 0)
             let folderId = sqlite3_column_int64(stmt, 1)
-            let path = readText(stmt, column: 2) ?? ""
+            let path = readBlob(stmt, column: 2).flatMap { crypto.decryptText($0) } ?? ""
             let hash = readText(stmt, column: 3) ?? ""
             let mod = sqlite3_column_double(stmt, 4)
             let size = sqlite3_column_int64(stmt, 5)
-            map[path] = (id, folderId, hash, mod, size)
+            if !path.isEmpty { map[path] = (id, folderId, hash, mod, size) }
         }
         return map
     }
@@ -1387,14 +1598,15 @@ public actor OrmmaDatabase {
         newFileSize: Int64,
         isRenameFromPath oldPathToMove: String? = nil
     ) throws -> Bool {
-        // Check if an existing document already has this exact content_hash AND has chunks + vectors.
+        let keyedHash = crypto.keyedMetadataHash(contentHash)
+        // Check if an existing document already has this exact keyed content_hash AND has chunks + vectors.
         let srcStmt = try prepare("""
         SELECT id, title_enc, kind, author_enc, subject_enc, source_url_enc, page_count, content_blob
         FROM documents
         WHERE content_hash = ?1
         LIMIT 1;
         """)
-        bindText(srcStmt, index: 1, value: contentHash)
+        bindText(srcStmt, index: 1, value: keyedHash)
         guard sqlite3_step(srcStmt) == SQLITE_ROW else {
             sqlite3_finalize(srcStmt)
             return false
@@ -1419,9 +1631,10 @@ public actor OrmmaDatabase {
 
         // Fast in-place rename when the old file disappeared from disk!
         if let oldPathToMove {
+            let oldPathHmac = crypto.keyedMetadataHash(oldPathToMove)
             let checkOld = try prepare("SELECT id FROM documents WHERE path = ?1 AND content_hash = ?2;")
-            bindText(checkOld, index: 1, value: oldPathToMove)
-            bindText(checkOld, index: 2, value: contentHash)
+            bindText(checkOld, index: 1, value: oldPathHmac)
+            bindText(checkOld, index: 2, value: keyedHash)
             var oldId: Int64?
             if sqlite3_step(checkOld) == SQLITE_ROW {
                 oldId = sqlite3_column_int64(checkOld, 0)
@@ -1454,17 +1667,20 @@ public actor OrmmaDatabase {
                 sqlite3_finalize(oldChunkStmt)
 
                 invalidateCaches()
+                let newPathHmac = crypto.keyedMetadataHash(newPath)
+                let newPathEnc = try crypto.encryptText(newPath, compress: false)
                 try exec("BEGIN IMMEDIATE;")
                 do {
-                    let upd = try prepare("UPDATE documents SET folder_id = ?1, path = ?2, title_enc = ?3, modified_at = ?4, file_size = ?5, indexed_at = ?6 WHERE id = ?7;")
+                    let upd = try prepare("UPDATE documents SET folder_id = ?1, path = ?2, path_enc = ?3, title_enc = ?4, modified_at = ?5, file_size = ?6, indexed_at = ?7 WHERE id = ?8;")
                     defer { sqlite3_finalize(upd) }
                     sqlite3_bind_int64(upd, 1, targetFolderId)
-                    bindText(upd, index: 2, value: newPath)
-                    bindBlob(upd, index: 3, data: effectiveTitleEnc)
-                    sqlite3_bind_double(upd, 4, newModifiedAt.timeIntervalSince1970)
-                    sqlite3_bind_int64(upd, 5, newFileSize)
-                    sqlite3_bind_double(upd, 6, Date().timeIntervalSince1970)
-                    sqlite3_bind_int64(upd, 7, oldId)
+                    bindText(upd, index: 2, value: newPathHmac)
+                    bindBlob(upd, index: 3, data: newPathEnc)
+                    bindBlob(upd, index: 4, data: effectiveTitleEnc)
+                    sqlite3_bind_double(upd, 5, newModifiedAt.timeIntervalSince1970)
+                    sqlite3_bind_int64(upd, 6, newFileSize)
+                    sqlite3_bind_double(upd, 7, Date().timeIntervalSince1970)
+                    sqlite3_bind_int64(upd, 8, oldId)
                     guard sqlite3_step(upd) == SQLITE_DONE else {
                         throw OrmmaError.databaseQueryFailed(lastErrorMessage())
                     }
@@ -1545,11 +1761,13 @@ public actor OrmmaDatabase {
         let now = Date().timeIntervalSince1970
 
         invalidateCaches()
+        let newPathHmac = crypto.keyedMetadataHash(newPath)
+        let newPathEnc = try crypto.encryptText(newPath, compress: false)
         try exec("BEGIN IMMEDIATE;")
         do {
             // Remove existing doc at newPath if present
             let existingStmt = try prepare("SELECT id FROM documents WHERE path = ?1;")
-            bindText(existingStmt, index: 1, value: newPath)
+            bindText(existingStmt, index: 1, value: newPathHmac)
             var existingId: Int64?
             if sqlite3_step(existingStmt) == SQLITE_ROW { existingId = sqlite3_column_int64(existingStmt, 0) }
             sqlite3_finalize(existingStmt)
@@ -1563,24 +1781,25 @@ public actor OrmmaDatabase {
 
             let insDoc = try prepare("""
             INSERT INTO documents (
-                folder_id, path, title_enc, kind, content_hash, modified_at,
+                folder_id, path, path_enc, title_enc, kind, content_hash, modified_at,
                 file_size, author_enc, subject_enc, source_url_enc, page_count, content_blob, indexed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);
             """)
             defer { sqlite3_finalize(insDoc) }
             sqlite3_bind_int64(insDoc, 1, targetFolderId)
-            bindText(insDoc, index: 2, value: newPath)
-            bindBlob(insDoc, index: 3, data: titleEnc)
-            bindText(insDoc, index: 4, value: kindRaw)
-            bindText(insDoc, index: 5, value: contentHash)
-            sqlite3_bind_double(insDoc, 6, newModifiedAt.timeIntervalSince1970)
-            sqlite3_bind_int64(insDoc, 7, newFileSize)
-            bindOptionalBlob(insDoc, index: 8, data: authorEnc)
-            bindOptionalBlob(insDoc, index: 9, data: subjectEnc)
-            bindOptionalBlob(insDoc, index: 10, data: urlEnc)
-            bindOptionalInt(insDoc, index: 11, value: pageCount)
-            bindBlob(insDoc, index: 12, data: contentBlob)
-            sqlite3_bind_double(insDoc, 13, now)
+            bindText(insDoc, index: 2, value: newPathHmac)
+            bindBlob(insDoc, index: 3, data: newPathEnc)
+            bindBlob(insDoc, index: 4, data: titleEnc)
+            bindText(insDoc, index: 5, value: kindRaw)
+            bindText(insDoc, index: 6, value: keyedHash)
+            sqlite3_bind_double(insDoc, 7, newModifiedAt.timeIntervalSince1970)
+            sqlite3_bind_int64(insDoc, 8, newFileSize)
+            bindOptionalBlob(insDoc, index: 9, data: authorEnc)
+            bindOptionalBlob(insDoc, index: 10, data: subjectEnc)
+            bindOptionalBlob(insDoc, index: 11, data: urlEnc)
+            bindOptionalInt(insDoc, index: 12, value: pageCount)
+            bindBlob(insDoc, index: 13, data: contentBlob)
+            sqlite3_bind_double(insDoc, 14, now)
             guard sqlite3_step(insDoc) == SQLITE_DONE else {
                 throw OrmmaError.databaseQueryFailed(lastErrorMessage())
             }
@@ -1661,6 +1880,9 @@ public actor OrmmaDatabase {
         }
         let canonicalString = String(data: canonicalUTF8, encoding: .utf8) ?? document.fullText
 
+        let pathHmac = crypto.keyedMetadataHash(document.path)
+        let pathEnc = try crypto.encryptText(document.path, compress: false)
+        let keyedHash = crypto.keyedMetadataHash(document.contentHash)
         let titleEnc = try crypto.encryptText(document.title)
         let authorEnc = try crypto.encryptOptionalText(document.author)
         let subjectEnc = try crypto.encryptOptionalText(document.subject)
@@ -1673,7 +1895,7 @@ public actor OrmmaDatabase {
         do {
             let findStmt = try prepare("SELECT id FROM documents WHERE path = ?1;")
             var existingDocId: Int64?
-            bindText(findStmt, index: 1, value: document.path)
+            bindText(findStmt, index: 1, value: pathHmac)
             if sqlite3_step(findStmt) == SQLITE_ROW {
                 existingDocId = sqlite3_column_int64(findStmt, 0)
             }
@@ -1686,25 +1908,26 @@ public actor OrmmaDatabase {
                 try deleteChunksAndFTS(forDocumentId: existingId)
                 let updateStmt = try prepare("""
                 UPDATE documents
-                SET folder_id = ?1, title_enc = ?2, kind = ?3, content_hash = ?4,
-                    modified_at = ?5, file_size = ?6, author_enc = ?7, subject_enc = ?8,
-                    source_url_enc = ?9, page_count = ?10, content_blob = ?11, indexed_at = ?12
-                WHERE id = ?13;
+                SET folder_id = ?1, path_enc = ?2, title_enc = ?3, kind = ?4, content_hash = ?5,
+                    modified_at = ?6, file_size = ?7, author_enc = ?8, subject_enc = ?9,
+                    source_url_enc = ?10, page_count = ?11, content_blob = ?12, indexed_at = ?13
+                WHERE id = ?14;
                 """)
                 defer { sqlite3_finalize(updateStmt) }
                 sqlite3_bind_int64(updateStmt, 1, folderId)
-                bindBlob(updateStmt, index: 2, data: titleEnc)
-                bindText(updateStmt, index: 3, value: document.kind.rawValue)
-                bindText(updateStmt, index: 4, value: document.contentHash)
-                sqlite3_bind_double(updateStmt, 5, document.modifiedAt.timeIntervalSince1970)
-                sqlite3_bind_int64(updateStmt, 6, document.fileSize)
-                bindOptionalBlob(updateStmt, index: 7, data: authorEnc)
-                bindOptionalBlob(updateStmt, index: 8, data: subjectEnc)
-                bindOptionalBlob(updateStmt, index: 9, data: urlEnc)
-                bindOptionalInt(updateStmt, index: 10, value: document.pageCount)
-                bindBlob(updateStmt, index: 11, data: contentBlob)
-                sqlite3_bind_double(updateStmt, 12, now)
-                sqlite3_bind_int64(updateStmt, 13, existingId)
+                bindBlob(updateStmt, index: 2, data: pathEnc)
+                bindBlob(updateStmt, index: 3, data: titleEnc)
+                bindText(updateStmt, index: 4, value: document.kind.rawValue)
+                bindText(updateStmt, index: 5, value: keyedHash)
+                sqlite3_bind_double(updateStmt, 6, document.modifiedAt.timeIntervalSince1970)
+                sqlite3_bind_int64(updateStmt, 7, document.fileSize)
+                bindOptionalBlob(updateStmt, index: 8, data: authorEnc)
+                bindOptionalBlob(updateStmt, index: 9, data: subjectEnc)
+                bindOptionalBlob(updateStmt, index: 10, data: urlEnc)
+                bindOptionalInt(updateStmt, index: 11, value: document.pageCount)
+                bindBlob(updateStmt, index: 12, data: contentBlob)
+                sqlite3_bind_double(updateStmt, 13, now)
+                sqlite3_bind_int64(updateStmt, 14, existingId)
                 guard sqlite3_step(updateStmt) == SQLITE_DONE else {
                     throw OrmmaError.databaseQueryFailed(lastErrorMessage())
                 }
@@ -1712,24 +1935,25 @@ public actor OrmmaDatabase {
             } else {
                 let insertStmt = try prepare("""
                 INSERT INTO documents (
-                    folder_id, path, title_enc, kind, content_hash, modified_at,
+                    folder_id, path, path_enc, title_enc, kind, content_hash, modified_at,
                     file_size, author_enc, subject_enc, source_url_enc, page_count, content_blob, indexed_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);
                 """)
                 defer { sqlite3_finalize(insertStmt) }
                 sqlite3_bind_int64(insertStmt, 1, folderId)
-                bindText(insertStmt, index: 2, value: document.path)
-                bindBlob(insertStmt, index: 3, data: titleEnc)
-                bindText(insertStmt, index: 4, value: document.kind.rawValue)
-                bindText(insertStmt, index: 5, value: document.contentHash)
-                sqlite3_bind_double(insertStmt, 6, document.modifiedAt.timeIntervalSince1970)
-                sqlite3_bind_int64(insertStmt, 7, document.fileSize)
-                bindOptionalBlob(insertStmt, index: 8, data: authorEnc)
-                bindOptionalBlob(insertStmt, index: 9, data: subjectEnc)
-                bindOptionalBlob(insertStmt, index: 10, data: urlEnc)
-                bindOptionalInt(insertStmt, index: 11, value: document.pageCount)
-                bindBlob(insertStmt, index: 12, data: contentBlob)
-                sqlite3_bind_double(insertStmt, 13, now)
+                bindText(insertStmt, index: 2, value: pathHmac)
+                bindBlob(insertStmt, index: 3, data: pathEnc)
+                bindBlob(insertStmt, index: 4, data: titleEnc)
+                bindText(insertStmt, index: 5, value: document.kind.rawValue)
+                bindText(insertStmt, index: 6, value: keyedHash)
+                sqlite3_bind_double(insertStmt, 7, document.modifiedAt.timeIntervalSince1970)
+                sqlite3_bind_int64(insertStmt, 8, document.fileSize)
+                bindOptionalBlob(insertStmt, index: 9, data: authorEnc)
+                bindOptionalBlob(insertStmt, index: 10, data: subjectEnc)
+                bindOptionalBlob(insertStmt, index: 11, data: urlEnc)
+                bindOptionalInt(insertStmt, index: 12, value: document.pageCount)
+                bindBlob(insertStmt, index: 13, data: contentBlob)
+                sqlite3_bind_double(insertStmt, 14, now)
                 guard sqlite3_step(insertStmt) == SQLITE_DONE else {
                     throw OrmmaError.databaseQueryFailed(lastErrorMessage())
                 }
@@ -1779,12 +2003,12 @@ public actor OrmmaDatabase {
                 let chunkId = sqlite3_last_insert_rowid(db)
 
                 if !chunk.embedding.isEmpty {
-                    let qVec = QuantizedVectorMatrix.quantize(chunk.embedding)
+                    let (qVec, scale) = QuantizedVectorMatrix.quantizeScaled(chunk.embedding)
                     sqlite3_reset(insertVec); sqlite3_clear_bindings(insertVec)
                     sqlite3_bind_int64(insertVec, 1, chunkId)
                     sqlite3_bind_int(insertVec, 2, kindCompact)
                     sqlite3_bind_int64(insertVec, 3, folderId)
-                    bindInt8Vector(insertVec, index: 4, vector: qVec)
+                    bindScaledInt8Vector(insertVec, index: 4, vector: qVec, scale: scale)
                     guard sqlite3_step(insertVec) == SQLITE_DONE else {
                         throw OrmmaError.databaseQueryFailed(lastErrorMessage())
                     }
@@ -1835,7 +2059,7 @@ public actor OrmmaDatabase {
     public func chunksMissingEmbeddings(limit: Int = 200) throws -> [(chunkId: Int64, kindId: Int32, folderId: Int64, embedInput: String)] {
         let sql = """
         SELECT c.id, c.document_id, c.byte_offset, c.byte_length, c.heading_enc,
-               d.kind, d.folder_id, d.title_enc, d.content_blob
+               d.kind, d.folder_id, d.title_enc, d.author_enc, d.content_blob
         FROM chunks c
         JOIN documents d ON d.id = c.document_id
         LEFT JOIN chunk_vectors v ON v.chunk_id = c.id
@@ -1846,7 +2070,7 @@ public actor OrmmaDatabase {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(limit))
 
-        var docCache: [Int64: (title: String, utf8: Data)] = [:]
+        var docCache: [Int64: (title: String, author: String?, utf8: Data)] = [:]
         var rows: [(Int64, Int32, Int64, String)] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let chunkId = sqlite3_column_int64(stmt, 0)
@@ -1857,19 +2081,27 @@ public actor OrmmaDatabase {
             let kind = SourceKind(rawValue: readText(stmt, column: 5) ?? "note") ?? .note
             let folderId = sqlite3_column_int64(stmt, 6)
 
-            let docInfo: (title: String, utf8: Data)
+            let docInfo: (title: String, author: String?, utf8: Data)
             if let cached = docCache[docId] {
                 docInfo = cached
             } else {
                 let title = readBlob(stmt, column: 7).flatMap { crypto.decryptText($0) } ?? ""
-                let full = readBlob(stmt, column: 8).flatMap { crypto.decryptText($0) } ?? ""
-                let entry = (title, Data(full.utf8))
+                let author = readBlob(stmt, column: 8).flatMap { crypto.decryptText($0) }
+                let full = readBlob(stmt, column: 9).flatMap { crypto.decryptText($0) } ?? ""
+                let entry = (title, author, Data(full.utf8))
                 docCache[docId] = entry
                 docInfo = entry
             }
 
             let text = Self.sliceUTF8(docInfo.utf8, offset: offset, length: length)
-            let input = [docInfo.title, heading, text].compactMap { $0 }.joined(separator: "\n")
+            let input = OnDeviceEmbedder.contextualEmbedInput(
+                title: docInfo.title,
+                kind: kind,
+                heading: heading,
+                author: docInfo.author,
+                extraMeta: nil,
+                text: text
+            )
             rows.append((chunkId, kind.compactId, folderId, input))
         }
         return rows
@@ -1877,18 +2109,20 @@ public actor OrmmaDatabase {
 
     public func updateChunkEmbeddings(_ updates: [(chunkId: Int64, kindId: Int32, folderId: Int64, embedding: [Float])]) throws {
         guard !updates.isEmpty else { return }
-        invalidateCaches()
+        var quantizedUpdates: [(chunkId: Int64, kindId: Int32, folderId: Int64, qVec: [Int8], scale: Float)] = []
+        quantizedUpdates.reserveCapacity(updates.count)
         try exec("BEGIN IMMEDIATE;")
         do {
             let stmt = try prepare("INSERT OR REPLACE INTO chunk_vectors (chunk_id, kind_id, folder_id, vec) VALUES (?1, ?2, ?3, ?4);")
             defer { sqlite3_finalize(stmt) }
             for item in updates {
-                let qVec = QuantizedVectorMatrix.quantize(item.embedding)
+                let (qVec, scale) = QuantizedVectorMatrix.quantizeScaled(item.embedding)
+                quantizedUpdates.append((item.chunkId, item.kindId, item.folderId, qVec, scale))
                 sqlite3_reset(stmt); sqlite3_clear_bindings(stmt)
                 sqlite3_bind_int64(stmt, 1, item.chunkId)
                 sqlite3_bind_int(stmt, 2, item.kindId)
                 sqlite3_bind_int64(stmt, 3, item.folderId)
-                bindInt8Vector(stmt, index: 4, vector: qVec)
+                bindScaledInt8Vector(stmt, index: 4, vector: qVec, scale: scale)
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw OrmmaError.databaseQueryFailed(lastErrorMessage())
                 }
@@ -1897,6 +2131,22 @@ public actor OrmmaDatabase {
         } catch {
             try? exec("ROLLBACK;")
             throw error
+        }
+        // F6: Incrementally append/update the cached vector matrix in-place instead of dropping 100k rows!
+        if var mat = cachedVectorMatrix, mat.coarseIndex == nil {
+            for item in quantizedUpdates where item.qVec.count == mat.dimension {
+                mat.appendOrUpdate(
+                    chunkId: item.chunkId,
+                    kind: SourceKind.fromCompactId(item.kindId),
+                    folderId: item.folderId,
+                    quantized: item.qVec,
+                    scale: item.scale
+                )
+            }
+            cachedVectorMatrix = mat
+            cachedVectorsDataVersion = currentDataVersion()
+        } else {
+            cachedVectorMatrix = nil
         }
     }
 
@@ -2070,34 +2320,43 @@ public actor OrmmaDatabase {
             var kinds: [SourceKind] = []
             var folderIds: [Int64] = []
             var flatData: [Int8] = []
+            var scales: [Float] = []
             chunkIds.reserveCapacity(rowCount)
             kinds.reserveCapacity(rowCount)
             folderIds.reserveCapacity(rowCount)
-            var expectedDim = 0
+            scales.reserveCapacity(rowCount)
+            let targetDim = queryVector.count
+            flatData.reserveCapacity(rowCount * targetDim)
 
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let blob = sqlite3_column_blob(stmt, 3) else { continue }
-                let dim = Int(sqlite3_column_bytes(stmt, 3))
-                guard dim > 0 else { continue }
-                if expectedDim == 0 {
-                    expectedDim = dim
-                    flatData.reserveCapacity(rowCount * dim)
+                let byteCount = Int(sqlite3_column_bytes(stmt, 3))
+                let rowScale: Float
+                let vecPtr: UnsafePointer<Int8>
+                if byteCount == targetDim + 4 {
+                    rowScale = blob.loadUnaligned(as: Float.self)
+                    vecPtr = blob.advanced(by: 4).assumingMemoryBound(to: Int8.self)
+                } else if byteCount == targetDim {
+                    rowScale = Float(1.0 / 127.0)
+                    vecPtr = blob.assumingMemoryBound(to: Int8.self)
+                } else {
+                    continue
                 }
-                guard dim == expectedDim else { continue }
 
                 chunkIds.append(sqlite3_column_int64(stmt, 0))
                 kinds.append(SourceKind.fromCompactId(sqlite3_column_int(stmt, 1)))
                 folderIds.append(sqlite3_column_int64(stmt, 2))
-                let ptr = blob.assumingMemoryBound(to: Int8.self)
-                flatData.append(contentsOf: UnsafeBufferPointer(start: ptr, count: dim))
+                scales.append(rowScale)
+                flatData.append(contentsOf: UnsafeBufferPointer(start: vecPtr, count: targetDim))
             }
 
             cachedVectorMatrix = QuantizedVectorMatrix(
-                dimension: expectedDim,
+                dimension: targetDim,
                 chunkIds: chunkIds,
                 documentKinds: kinds,
                 folderIds: folderIds,
-                data: flatData
+                data: flatData,
+                scales: scales
             )
             cachedVectorsDataVersion = dv
         }
@@ -2119,9 +2378,9 @@ public actor OrmmaDatabase {
         allowedFolderIds: Set<Int64>?,
         limit: Int
     ) throws -> [(chunkId: Int64, sim: Double)] {
-        let qInt = QuantizedVectorMatrix.quantize(queryVector)
+        let (qInt, qScale) = QuantizedVectorMatrix.quantizeScaled(queryVector)
         let qDim = qInt.count
-        let invScale = 1.0 / (127.0 * 127.0)
+        let qScaleD = Double(qScale)
 
         var clauses: [String] = []
         var nextParam: Int32 = 1
@@ -2164,16 +2423,25 @@ public actor OrmmaDatabase {
             guard let qPtr = qBuf.baseAddress else { return }
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let blob = sqlite3_column_blob(stmt, 1) else { continue }
-                let dim = Int(sqlite3_column_bytes(stmt, 1))
-                guard dim == qDim else { continue }
-                let rowPtr = blob.assumingMemoryBound(to: Int8.self)
+                let byteCount = Int(sqlite3_column_bytes(stmt, 1))
+                let rowScale: Double
+                let rowPtr: UnsafePointer<Int8>
+                if byteCount == qDim + 4 {
+                    rowScale = Double(blob.loadUnaligned(as: Float.self))
+                    rowPtr = blob.advanced(by: 4).assumingMemoryBound(to: Int8.self)
+                } else if byteCount == qDim {
+                    rowScale = 1.0 / 127.0
+                    rowPtr = blob.assumingMemoryBound(to: Int8.self)
+                } else {
+                    continue
+                }
                 var dot: Int32 = 0
                 var j = 0
                 while j < qDim {
                     dot &+= Int32(qPtr[j]) &* Int32(rowPtr[j])
                     j &+= 1
                 }
-                let sim = Double(dot) * invScale
+                let sim = Double(dot) * rowScale * qScaleD
                 if sim > minTopSim {
                     let cid = sqlite3_column_int64(stmt, 0)
                     top.append((cid, sim))
@@ -2213,9 +2481,10 @@ public actor OrmmaDatabase {
     /// Resolves an indexed document's ID, title, and kind from its standardized file path.
     public func fetchDocumentSummary(byPath path: String) throws -> (id: Int64, title: String, kind: SourceKind)? {
         let stdPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        let pathHmac = crypto.keyedMetadataHash(stdPath)
         let stmt = try prepare("SELECT id, title_enc, kind FROM documents WHERE path = ?1 LIMIT 1;")
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: stdPath)
+        bindText(stmt, index: 1, value: pathHmac)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         let id = sqlite3_column_int64(stmt, 0)
         let title = readBlob(stmt, column: 1).flatMap { crypto.decryptText($0) } ?? URL(fileURLWithPath: stdPath).lastPathComponent
@@ -2227,7 +2496,7 @@ public actor OrmmaDatabase {
         guard !ids.isEmpty else { return [:] }
         let placeholders = ids.map { _ in "?" }.joined(separator: ",")
         let sql = """
-        SELECT c.id, c.document_id, d.path, d.title_enc, d.kind, d.author_enc, d.modified_at,
+        SELECT c.id, c.document_id, d.path_enc, d.title_enc, d.kind, d.author_enc, d.modified_at,
                c.chunk_index, c.byte_offset, c.byte_length, c.locator_enc, c.page_number,
                c.line_start, c.line_end, c.heading_enc, d.content_blob
         FROM chunks c
@@ -2272,7 +2541,7 @@ public actor OrmmaDatabase {
         }
 
         let surrStmt = try prepare("""
-        SELECT c.id, c.document_id, d.path, d.title_enc, d.kind, d.author_enc, d.modified_at,
+        SELECT c.id, c.document_id, d.path_enc, d.title_enc, d.kind, d.author_enc, d.modified_at,
                c.chunk_index, c.byte_offset, c.byte_length, c.locator_enc, c.page_number,
                c.line_start, c.line_end, c.heading_enc, d.content_blob
         FROM chunks c
@@ -2381,7 +2650,7 @@ public actor OrmmaDatabase {
         let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
 
         let sql = """
-        SELECT id, folder_id, path, title_enc, kind, content_hash, modified_at, file_size,
+        SELECT id, folder_id, path_enc, title_enc, kind, content_hash, modified_at, file_size,
                author_enc, subject_enc, source_url_enc, page_count, indexed_at
         FROM documents
         \(whereClause)
@@ -2401,7 +2670,7 @@ public actor OrmmaDatabase {
             docs.append(DocumentRecord(
                 id: sqlite3_column_int64(stmt, 0),
                 folderId: sqlite3_column_int64(stmt, 1),
-                path: readText(stmt, column: 2) ?? "",
+                path: readBlob(stmt, column: 2).flatMap { crypto.decryptText($0) } ?? "",
                 title: readBlob(stmt, column: 3).flatMap { crypto.decryptText($0) } ?? "",
                 kind: kindVal,
                 contentHash: readText(stmt, column: 5) ?? "",
@@ -2612,6 +2881,16 @@ public actor OrmmaDatabase {
         }
     }
 
+    public func pruneHistory(olderThan cutoff: Date) throws {
+        guard !isReadOnly else { return }
+        let stmt = try prepare("DELETE FROM history WHERE created_at < ?1;")
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw OrmmaError.databaseQueryFailed(lastErrorMessage())
+        }
+    }
+
     // MARK: - Key-Value Meta
 
     public func setMeta(key: String, value: String) throws {
@@ -2736,10 +3015,16 @@ public actor OrmmaDatabase {
         let fsEventId: UInt64? = sqlite3_column_type(stmt, 7) == SQLITE_NULL
             ? nil
             : UInt64(bitPattern: sqlite3_column_int64(stmt, 7))
+        let fallbackPath = readText(stmt, column: 1) ?? ""
+        let fallbackName = readText(stmt, column: 2) ?? ""
+        let pathEnc = readBlob(stmt, column: 8)
+        let nameEnc = readBlob(stmt, column: 9)
+        let decryptedPath = pathEnc.flatMap { crypto.decryptText($0) } ?? fallbackPath
+        let decryptedName = nameEnc.flatMap { crypto.decryptText($0) } ?? fallbackName
         return IndexedFolder(
             id: sqlite3_column_int64(stmt, 0),
-            path: readText(stmt, column: 1) ?? "",
-            displayName: readText(stmt, column: 2) ?? "",
+            path: decryptedPath,
+            displayName: decryptedName,
             addedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3)),
             lastIndexedAt: lastIndexed,
             documentCount: Int(sqlite3_column_int(stmt, 5)),
@@ -2754,7 +3039,7 @@ public actor OrmmaDatabase {
     ) -> ChunkRecord {
         let chunkId = sqlite3_column_int64(stmt, 0)
         let docId = sqlite3_column_int64(stmt, 1)
-        let docPath = readText(stmt, column: 2) ?? ""
+        let docPath = readBlob(stmt, column: 2).flatMap { crypto.decryptText($0) } ?? ""
         let kind = SourceKind(rawValue: readText(stmt, column: 4) ?? "note") ?? .note
         let modDate = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
         let chunkIndex = Int(sqlite3_column_int(stmt, 7))
@@ -2840,6 +3125,20 @@ public actor OrmmaDatabase {
     private func bindOptionalInt(_ stmt: OpaquePointer, index: Int32, value: Int?) {
         if let value { sqlite3_bind_int(stmt, index, Int32(value)) }
         else { sqlite3_bind_null(stmt, index) }
+    }
+
+    private func bindScaledInt8Vector(_ stmt: OpaquePointer, index: Int32, vector: [Int8], scale: Float) {
+        guard !vector.isEmpty else {
+            sqlite3_bind_null(stmt, index)
+            return
+        }
+        var blob = Data(capacity: 4 + vector.count)
+        var s = scale
+        withUnsafeBytes(of: &s) { blob.append(contentsOf: $0) }
+        vector.withUnsafeBytes { blob.append(contentsOf: $0) }
+        blob.withUnsafeBytes { raw in
+            _ = sqlite3_bind_blob(stmt, index, raw.baseAddress, Int32(raw.count), SQLITE_TRANSIENT_DESTRUCTOR)
+        }
     }
 
     private func bindInt8Vector(_ stmt: OpaquePointer, index: Int32, vector: [Int8]) {

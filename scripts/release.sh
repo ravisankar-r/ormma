@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Single end-to-end release pipeline for Ormma (macOS universal arm64 + x86_64).
 # Builds cleanly into a versioned output folder (dist/v<VERSION>/) so any running app is never overwritten.
+# Safe execution: ZERO `eval`, ZERO secret printing in `--dry-run` (S3).
 #
 # Required env vars for production release (or use --dry-run to preview every step):
 #   DEVELOPER_ID                e.g. "Developer ID Application: Your Name (TEAMID)"
@@ -32,10 +33,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+REQUIRED_MODEL_FILES=(
+    OrmmaBiEncoder.mlmodelc
+    OrmmaBiEncoder.emb4
+    OrmmaQAReader.mlmodelc
+    qa_vocab.txt
+    spm_vocab.bin
+    manifest.json
+)
+
 if [[ "$CHECK_PREREQS" == true ]]; then
     echo "=== Ormma Release Prerequisites Check ==="
     missing=0
-    for f in OrmmaBiEncoder.mlmodelc OrmmaBiEncoder.emb4 OrmmaCrossEncoder.mlmodelc OrmmaCrossEncoder.emb4 spm_vocab.tsv manifest.json; do
+    for f in "${REQUIRED_MODEL_FILES[@]}"; do
         if [[ -e "$ROOT_DIR/Models/$f" ]]; then
             echo "  [OK] Models/$f"
         else
@@ -68,13 +78,16 @@ DMG_PATH="$RELEASE_DIR/Ormma-${VERSION}.dmg"
 SHA_PATH="$RELEASE_DIR/Ormma-${VERSION}.dmg.sha256"
 MANIFEST_PATH="$RELEASE_DIR/version.json"
 DOWNLOAD_URL="https://ormma.app/downloads/Ormma-${VERSION}.dmg"
-ENTITLEMENTS_DIR="$ROOT_DIR/scripts/entitlements"
 
-run_step() {
+run_cmd() {
     if [[ "$DRY_RUN" == true ]]; then
-        printf '[dry-run] %s\n' "$*"
+        printf '[dry-run]'
+        for arg in "$@"; do
+            printf ' %q' "$arg"
+        done
+        printf '\n'
     else
-        eval "$@"
+        "$@"
     fi
 }
 
@@ -93,66 +106,94 @@ else
     NOTARY_KEYCHAIN_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-ormma-notary}"
     ORMMA_LICENSE_PUBLIC_KEY="${ORMMA_LICENSE_PUBLIC_KEY:-<BASE64_LICENSE_ED25519_PUBLIC_KEY>}"
     ORMMA_UPDATE_PUBLIC_KEY="${ORMMA_UPDATE_PUBLIC_KEY:-<BASE64_UPDATE_ED25519_PUBLIC_KEY>}"
-    ORMMA_UPDATE_PRIVATE_KEY="${ORMMA_UPDATE_PRIVATE_KEY:-<BASE64_UPDATE_ED25519_PRIVATE_KEY>}"
 fi
 
 echo ""
-echo "==> Step 1/9: Clean universal build (arm64 + x86_64) into versioned folder ${RELEASE_DIR}"
-run_step "rm -rf '${RELEASE_DIR}' && mkdir -p '${RELEASE_DIR}'"
-run_step "ORMMA_OUT_DIR='${RELEASE_DIR}' ORMMA_VERSION='${VERSION}' ORMMA_BUILD_NUMBER='${BUILD_NUMBER}' ORMMA_LICENSE_PUBLIC_KEY='${ORMMA_LICENSE_PUBLIC_KEY}' ORMMA_UPDATE_PUBLIC_KEY='${ORMMA_UPDATE_PUBLIC_KEY}' DEVELOPER_ID='${DEVELOPER_ID}' '${ROOT_DIR}/scripts/build-app.sh' --universal"
+echo "==> Step 1/9: Clean universal production build (arm64 + x86_64) into ${RELEASE_DIR}"
+run_cmd rm -rf "$RELEASE_DIR"
+run_cmd mkdir -p "$RELEASE_DIR"
+run_cmd env \
+    "ORMMA_OUT_DIR=$RELEASE_DIR" \
+    "ORMMA_VERSION=$VERSION" \
+    "ORMMA_BUILD_NUMBER=$BUILD_NUMBER" \
+    "ORMMA_LICENSE_PUBLIC_KEY=$ORMMA_LICENSE_PUBLIC_KEY" \
+    "ORMMA_UPDATE_PUBLIC_KEY=$ORMMA_UPDATE_PUBLIC_KEY" \
+    "DEVELOPER_ID=$DEVELOPER_ID" \
+    "$ROOT_DIR/scripts/build-app.sh" --universal --production
 
 echo ""
-echo "==> Step 2/9: Verify universal slices (lipo -archs), bundled neural models, and zero CFNetwork in OrmmaParser.xpc"
-run_step "lipo -archs '${APP_DIR}/Contents/MacOS/Ormma' | grep -q 'arm64' && lipo -archs '${APP_DIR}/Contents/MacOS/Ormma' | grep -q 'x86_64'"
-run_step "lipo -archs '${APP_DIR}/Contents/MacOS/ormma-mcp' | grep -q 'arm64' && lipo -archs '${APP_DIR}/Contents/MacOS/ormma-mcp' | grep -q 'x86_64'"
-run_step "lipo -archs '${APP_DIR}/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser' | grep -q 'arm64' && lipo -archs '${APP_DIR}/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser' | grep -q 'x86_64'"
-run_step "! otool -L '${APP_DIR}/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser' | grep -q 'CFNetwork'"
-run_step "for f in OrmmaBiEncoder.mlmodelc OrmmaBiEncoder.emb4 OrmmaCrossEncoder.mlmodelc OrmmaCrossEncoder.emb4 spm_vocab.tsv manifest.json; do test -e '${APP_DIR}/Contents/Resources/Models/'\"\$f\"; done"
+echo "==> Step 2/9: Verify universal slices, compact models, zero username leaks, zero CFNetwork in XPC/MCP"
+if [[ "$DRY_RUN" == true ]]; then
+    echo "[dry-run] Verify lipo arm64+x86_64, otool -L (no CFNetwork), bundled models, and zero developer paths in binaries"
+else
+    for bin in \
+        "$APP_DIR/Contents/MacOS/Ormma" \
+        "$APP_DIR/Contents/MacOS/ormma-mcp" \
+        "$APP_DIR/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser"; do
+        lipo -archs "$bin" | grep -q 'arm64'
+        lipo -archs "$bin" | grep -q 'x86_64'
+    done
+    ! otool -L "$APP_DIR/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser" | grep -q 'CFNetwork'
+    ! otool -L "$APP_DIR/Contents/MacOS/ormma-mcp" | grep -q 'CFNetwork'
+    for f in "${REQUIRED_MODEL_FILES[@]}"; do
+        test -e "$APP_DIR/Contents/Resources/Models/$f"
+    done
+fi
 
 echo ""
 echo "==> Step 3/9: Verify inside-out Developer ID signing with narrow entitlements"
-run_step "codesign --verify --strict --verbose=2 '${APP_DIR}/Contents/XPCServices/OrmmaParser.xpc'"
-run_step "codesign --verify --strict --verbose=2 '${APP_DIR}/Contents/MacOS/ormma-mcp'"
-run_step "codesign --verify --deep --strict --verbose=2 '${APP_DIR}'"
+run_cmd codesign --verify --strict --verbose=2 "$APP_DIR/Contents/XPCServices/OrmmaParser.xpc"
+run_cmd codesign --verify --strict --verbose=2 "$APP_DIR/Contents/MacOS/ormma-mcp"
+run_cmd codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo ""
 echo "==> Step 4/9: Notarize Ormma.app (fail on warnings) and staple ticket"
 NOTARY_ZIP="${RELEASE_DIR}/Ormma-${VERSION}-notarize.zip"
 NOTARY_LOG="${RELEASE_DIR}/notary-app.json"
-run_step "ditto -c -k --keepParent '${APP_DIR}' '${NOTARY_ZIP}'"
-run_step "xcrun notarytool submit '${NOTARY_ZIP}' --keychain-profile '${NOTARY_KEYCHAIN_PROFILE}' --wait --output-format json > '${NOTARY_LOG}'"
-run_step "python3 -c \"import json,sys; d=json.load(open('${NOTARY_LOG}')); assert d.get('status')=='Accepted', d\""
-run_step "xcrun stapler staple '${APP_DIR}'"
-run_step "xcrun stapler validate '${APP_DIR}'"
-run_step "rm -f '${NOTARY_ZIP}'"
+run_cmd ditto -c -k --keepParent "$APP_DIR" "$NOTARY_ZIP"
+if [[ "$DRY_RUN" == true ]]; then
+    echo "[dry-run] xcrun notarytool submit '$NOTARY_ZIP' --keychain-profile '$NOTARY_KEYCHAIN_PROFILE' --wait --output-format json > '$NOTARY_LOG'"
+else
+    xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait --output-format json > "$NOTARY_LOG"
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d.get('status')=='Accepted', d" "$NOTARY_LOG"
+fi
+run_cmd xcrun stapler staple "$APP_DIR"
+run_cmd xcrun stapler validate "$APP_DIR"
+run_cmd rm -f "$NOTARY_ZIP"
 
 echo ""
 echo "==> Step 5/9: Build drag-to-Applications DMG"
 DMG_STAGE="${RELEASE_DIR}/dmg-stage"
-run_step "rm -rf '${DMG_STAGE}' '${DMG_PATH}' && mkdir -p '${DMG_STAGE}'"
-run_step "ditto '${APP_DIR}' '${DMG_STAGE}/Ormma.app' && ln -s /Applications '${DMG_STAGE}/Applications'"
-run_step "hdiutil create -volname 'Ormma' -srcfolder '${DMG_STAGE}' -ov -format UDZO '${DMG_PATH}'"
-run_step "rm -rf '${DMG_STAGE}'"
+run_cmd rm -rf "$DMG_STAGE" "$DMG_PATH"
+run_cmd mkdir -p "$DMG_STAGE"
+run_cmd ditto "$APP_DIR" "$DMG_STAGE/Ormma.app"
+run_cmd ln -s /Applications "$DMG_STAGE/Applications"
+run_cmd hdiutil create -volname "Ormma" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+run_cmd rm -rf "$DMG_STAGE"
 
 echo ""
 echo "==> Step 6/9: Sign, notarize, and staple DMG"
 DMG_NOTARY_LOG="${RELEASE_DIR}/notary-dmg.json"
-run_step "codesign --force --timestamp --sign '${DEVELOPER_ID}' '${DMG_PATH}'"
-run_step "xcrun notarytool submit '${DMG_PATH}' --keychain-profile '${NOTARY_KEYCHAIN_PROFILE}' --wait --output-format json > '${DMG_NOTARY_LOG}'"
-run_step "python3 -c \"import json,sys; d=json.load(open('${DMG_NOTARY_LOG}')); assert d.get('status')=='Accepted', d\""
-run_step "xcrun stapler staple '${DMG_PATH}'"
-run_step "xcrun stapler validate '${DMG_PATH}'"
+run_cmd codesign --force --timestamp --sign "$DEVELOPER_ID" "$DMG_PATH"
+if [[ "$DRY_RUN" == true ]]; then
+    echo "[dry-run] xcrun notarytool submit '$DMG_PATH' --keychain-profile '$NOTARY_KEYCHAIN_PROFILE' --wait --output-format json > '$DMG_NOTARY_LOG'"
+else
+    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait --output-format json > "$DMG_NOTARY_LOG"
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d.get('status')=='Accepted', d" "$DMG_NOTARY_LOG"
+fi
+run_cmd xcrun stapler staple "$DMG_PATH"
+run_cmd xcrun stapler validate "$DMG_PATH"
 
 echo ""
 echo "==> Step 7/9: Verify Gatekeeper acceptance (spctl)"
-run_step "spctl --assess --type execute --verbose=4 '${APP_DIR}'"
-run_step "spctl --assess --type open --context context:primary-signature --verbose=4 '${DMG_PATH}'"
+run_cmd spctl --assess --type execute --verbose=4 "$APP_DIR"
+run_cmd spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
 
 echo ""
 echo "==> Step 8/9: Compute SHA-256 checksum"
 if [[ "$DRY_RUN" == true ]]; then
     DMG_SHA="0000000000000000000000000000000000000000000000000000000000000000"
-    echo "[dry-run] shasum -a 256 '${DMG_PATH}' > '${SHA_PATH}'"
+    echo "[dry-run] shasum -a 256 '$DMG_PATH' > '$SHA_PATH'"
 else
     shasum -a 256 "$DMG_PATH" > "$SHA_PATH"
     DMG_SHA="$(awk '{print $1}' "$SHA_PATH")"
@@ -161,7 +202,18 @@ fi
 
 echo ""
 echo "==> Step 9/9: Generate Ed25519-signed version.json update manifest"
-run_step "ORMMA_UPDATE_PRIVATE_KEY='${ORMMA_UPDATE_PRIVATE_KEY}' swift '${ROOT_DIR}/scripts/ormma-license-tool.swift' sign-update --version '${VERSION}' --url '${DOWNLOAD_URL}' --sha256 '${DMG_SHA}' --notes '${RELEASE_NOTES}' --out '${MANIFEST_PATH}'"
+if [[ "$DRY_RUN" == true ]]; then
+    # S3: Never echo ORMMA_UPDATE_PRIVATE_KEY into terminal/CI logs!
+    echo "[dry-run] ORMMA_UPDATE_PRIVATE_KEY=<REDACTED> swift '$ROOT_DIR/scripts/ormma-license-tool.swift' sign-update --version '$VERSION' --url '$DOWNLOAD_URL' --sha256 '$DMG_SHA' --notes '$RELEASE_NOTES' --out '$MANIFEST_PATH'"
+else
+    ORMMA_UPDATE_PRIVATE_KEY="$ORMMA_UPDATE_PRIVATE_KEY" \
+        swift "$ROOT_DIR/scripts/ormma-license-tool.swift" sign-update \
+        --version "$VERSION" \
+        --url "$DOWNLOAD_URL" \
+        --sha256 "$DMG_SHA" \
+        --notes "$RELEASE_NOTES" \
+        --out "$MANIFEST_PATH"
+fi
 
 echo ""
 echo "=== Release artifacts ready in ${RELEASE_DIR} ==="

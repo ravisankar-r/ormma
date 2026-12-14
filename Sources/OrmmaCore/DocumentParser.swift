@@ -89,7 +89,7 @@ public enum DocumentParser {
     private static let overlapWords = 30
 
     /// Sandboxed XPC helper entry point: parses ONLY from an already-opened read-only `FileHandle`
-    /// with zero filesystem path access beyond the temporary copy inside the XPC container (SEC-04).
+    /// completely in memory — ZERO plaintext temporary files ever written to disk (S2, SEC-04).
     public static func parseFileHandleInSandbox(
         handle: FileHandle,
         fileName: String,
@@ -97,44 +97,44 @@ public enum DocumentParser {
         fileSize: Int64,
         modifiedAt: Date
     ) async -> XPCParseOutcome {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ormma-xpc-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        do {
-            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-            let safeName = URL(fileURLWithPath: fileName).lastPathComponent
-            let tmpFile = tmpDir.appendingPathComponent(safeName.isEmpty ? "input.\(fileExtension)" : safeName)
-            let data = handle.readDataToEndOfFile()
-            try data.write(to: tmpFile)
-            let outcome = await parseWithOutcome(url: tmpFile, computeEmbeddings: false, useXPC: false)
-            switch outcome {
-            case .parsed(let res):
-                let env = XPCParsedDocumentEnvelope(
-                    title: res.document.title,
-                    kindRaw: res.document.kind.rawValue,
-                    contentHash: res.document.contentHash,
-                    modifiedAt: modifiedAt,
-                    fileSize: fileSize,
-                    author: res.document.author,
-                    subject: res.document.subject,
-                    sourceURL: res.document.sourceURL,
-                    pageCount: res.document.pageCount,
-                    fullText: res.document.fullText,
-                    chunks: res.chunks.map {
-                        XPCParsedChunkEnvelope(
-                            chunkIndex: $0.chunkIndex, text: $0.text, locator: $0.locator,
-                            pageNumber: $0.pageNumber, lineStart: $0.lineStart, lineEnd: $0.lineEnd,
-                            charOffset: $0.charOffset, charLength: $0.charLength, heading: $0.heading
-                        )
-                    },
-                    wasTruncated: res.wasTruncated
-                )
-                return .parsed(env)
-            case .skipped(let status, let reason):
-                return .skipped(status: status, reason: reason)
-            }
-        } catch {
-            return .skipped(status: .failed, reason: "Sandboxed parser error: \(error.localizedDescription)")
+        let safeName = URL(fileURLWithPath: fileName).lastPathComponent
+        let virtualName = safeName.isEmpty ? "input.\(fileExtension)" : safeName
+        let virtualURL = URL(fileURLWithPath: "/in-memory/\(virtualName)")
+        let rawData = handle.readDataToEndOfFile()
+        let outcome = parseInMemory(
+            url: virtualURL,
+            ext: fileExtension.lowercased(),
+            rawData: rawData,
+            modifiedAt: modifiedAt,
+            fileSize: fileSize,
+            embedder: .shared,
+            computeEmbeddings: false
+        )
+        switch outcome {
+        case .parsed(let res):
+            let env = XPCParsedDocumentEnvelope(
+                title: res.document.title,
+                kindRaw: res.document.kind.rawValue,
+                contentHash: res.document.contentHash,
+                modifiedAt: modifiedAt,
+                fileSize: fileSize,
+                author: res.document.author,
+                subject: res.document.subject,
+                sourceURL: res.document.sourceURL,
+                pageCount: res.document.pageCount,
+                fullText: res.document.fullText,
+                chunks: res.chunks.map {
+                    XPCParsedChunkEnvelope(
+                        chunkIndex: $0.chunkIndex, text: $0.text, locator: $0.locator,
+                        pageNumber: $0.pageNumber, lineStart: $0.lineStart, lineEnd: $0.lineEnd,
+                        charOffset: $0.charOffset, charLength: $0.charLength, heading: $0.heading
+                    )
+                },
+                wasTruncated: res.wasTruncated
+            )
+            return .parsed(env)
+        case .skipped(let status, let reason):
+            return .skipped(status: status, reason: reason)
         }
     }
 
@@ -163,7 +163,7 @@ public enum DocumentParser {
         useXPC: Bool = true
     ) async -> ParseOutcome {
         let ext = url.pathExtension.lowercased()
-        guard let kind = SourceKind.from(fileExtension: ext) else {
+        guard SourceKind.from(fileExtension: ext) != nil else {
             if SourceKind.isAudioExtension(ext) {
                 return .skipped(status: .skippedUnsupported, reason: "Audio transcription is not enabled in this build")
             }
@@ -193,6 +193,33 @@ public enum DocumentParser {
             rawData = data
         }
 
+        return parseInMemory(
+            url: url,
+            ext: ext,
+            rawData: rawData,
+            modifiedAt: modifiedAt,
+            fileSize: fileSize,
+            embedder: embedder,
+            computeEmbeddings: computeEmbeddings
+        )
+    }
+
+    private static func parseInMemory(
+        url: URL,
+        ext: String,
+        rawData: Data,
+        modifiedAt: Date,
+        fileSize: Int64,
+        embedder: OnDeviceEmbedder,
+        computeEmbeddings: Bool
+    ) -> ParseOutcome {
+        guard let kind = SourceKind.from(fileExtension: ext) else {
+            if SourceKind.isAudioExtension(ext) {
+                return .skipped(status: .skippedUnsupported, reason: "Audio transcription is not enabled in this build")
+            }
+            return .skipped(status: .skippedUnsupported, reason: "Unsupported file format (.\(ext))")
+        }
+
         let hash = sha256Hex(rawData)
         let defaultTitle = url.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "_", with: " ")
@@ -220,7 +247,7 @@ public enum DocumentParser {
 
         case .pdf:
             let pdfResult = parsePDFSafe(
-                url: url, defaultTitle: defaultTitle, hash: hash,
+                url: url, rawData: rawData, defaultTitle: defaultTitle, hash: hash,
                 modifiedAt: modifiedAt, fileSize: fileSize, embed: embedFn
             )
             return pdfResult
@@ -482,6 +509,7 @@ public enum DocumentParser {
 
     private static func parsePDFSafe(
         url: URL,
+        rawData: Data,
         defaultTitle: String,
         hash: String,
         modifiedAt: Date,
@@ -497,7 +525,7 @@ public enum DocumentParser {
 
         var isLockedPDF = false
         let openOK = OrmmaObjCTry({
-            guard let doc = PDFDocument(url: url) else { return }
+            guard let doc = PDFDocument(data: rawData) else { return }
             pdfDoc = doc
             isLockedPDF = doc.isLocked
             pageCount = doc.pageCount
@@ -1820,6 +1848,8 @@ public enum DocumentParser {
                     totalChars += cleanSec.count
 
                     let pieces = chunkTextPreservingTableHeaders(cleanSec, maxWords: maxChunkWords, overlap: max(overlapWords, 35))
+                    let sectionBaseOffset = max(0, totalChars - cleanSec.count)
+                    var runningPieceOffset = sectionBaseOffset
                     for (subIdx, piece) in pieces.enumerated() {
                         if chunks.count >= maxPassagesPerFile {
                             wasTruncated = true
@@ -1828,9 +1858,9 @@ public enum DocumentParser {
                         let heading = sec.heading ?? docTitle
                         let locator: String
                         if let h = sec.heading, !h.isEmpty {
-                            locator = pieces.count > 1 ? "§ \(h) (Part \(subIdx + 1))" : "§ \(h)"
+                            locator = pieces.count > 1 ? "§ \(h) › Paragraph \(subIdx + 1)" : "§ \(h)"
                         } else {
-                            locator = "Section \(chunkIdx + 1)"
+                            locator = "Paragraph \(chunkIdx + 1)"
                         }
                         let vector = embed(contextualEmbedInput(
                             title: docTitle,
@@ -1844,11 +1874,12 @@ public enum DocumentParser {
                             chunkIndex: chunkIdx,
                             text: piece,
                             locator: locator,
-                            charOffset: 0,
+                            charOffset: runningPieceOffset,
                             charLength: piece.count,
                             heading: heading,
                             embedding: vector
                         ))
+                        runningPieceOffset += max(1, piece.count)
                         chunkIdx += 1
                     }
                 }
@@ -1871,7 +1902,7 @@ public enum DocumentParser {
         var extractedString: String?
         var objcErr: NSString?
         let ok = OrmmaObjCTry({
-            if let attributed = try? NSAttributedString(url: url, options: [:], documentAttributes: nil) {
+            if let attributed = try? NSAttributedString(data: rawData, options: [:], documentAttributes: nil) {
                 extractedString = attributed.string
             }
         }, &objcErr)
@@ -2891,17 +2922,14 @@ public enum DocumentParser {
         extraMeta: String?,
         text: String
     ) -> String {
-        var meta: [String] = ["Document: \(title)", "Type: \(kind.singularName)"]
-        if let heading, !heading.isEmpty, heading.caseInsensitiveCompare(title) != .orderedSame {
-            meta.append("Section: \(heading)")
-        }
-        if let author, !author.isEmpty {
-            meta.append("Author: \(author)")
-        }
-        if let extraMeta, !extraMeta.isEmpty {
-            meta.append(extraMeta)
-        }
-        return "[\(meta.joined(separator: " | "))]\n\(text)"
+        OnDeviceEmbedder.contextualEmbedInput(
+            title: title,
+            kind: kind,
+            heading: heading,
+            author: author,
+            extraMeta: extraMeta,
+            text: text
+        )
     }
 
     /// Extracts main-content HTML sections split cleanly on `<h1>`–`<h4>` headings while running full `SEC-06` hidden-text stripping.

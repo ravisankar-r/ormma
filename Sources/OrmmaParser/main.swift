@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OrmmaCore
 
@@ -10,12 +11,19 @@ final class OrmmaParserConnectionHandler: NSObject, OrmmaParserXPCProtocol, @unc
         let call: (Data?, String?) -> Void
     }
 
-    func cancelActiveTask() {
+    func cancelActiveTask(terminateIfHung: Bool = false) {
         lock.lock()
         let task = activeTask
         activeTask = nil
         lock.unlock()
         task?.cancel()
+        if terminateIfHung && task != nil {
+            // S2: If the host invalidated the connection due to timeout while a native C/PDFKit call is stuck,
+            // exit cleanly so launchd respawns a fresh worker for the next file rather than leaking CPU/RAM.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+                Darwin._exit(0)
+            }
+        }
     }
 
     func parseFileHandle(
@@ -68,10 +76,10 @@ final class OrmmaParserServiceDelegate: NSObject, NSXPCListenerDelegate, @unchec
         newConnection.exportedInterface = NSXPCInterface(with: OrmmaParserXPCProtocol.self)
         newConnection.exportedObject = handler
         newConnection.invalidationHandler = {
-            handler.cancelActiveTask()
+            handler.cancelActiveTask(terminateIfHung: true)
         }
         newConnection.interruptionHandler = {
-            handler.cancelActiveTask()
+            handler.cancelActiveTask(terminateIfHung: true)
         }
         newConnection.resume()
         return true
@@ -81,6 +89,13 @@ final class OrmmaParserServiceDelegate: NSObject, NSXPCListenerDelegate, @unchec
 @main
 struct OrmmaParserMain {
     static func main() {
+        // S2: Apply defensive CPU & descriptor caps inside the sandboxed XPC parser process
+        // so hostile/zip-bomb/infinite-loop documents cannot hang or exhaust host resources.
+        var cpuLimit = rlimit(rlim_cur: 90, rlim_max: 120)
+        _ = setrlimit(RLIMIT_CPU, &cpuLimit)
+        var fileLimit = rlimit(rlim_cur: 128, rlim_max: 256)
+        _ = setrlimit(RLIMIT_NOFILE, &fileLimit)
+
         let delegate = OrmmaParserServiceDelegate()
         let listener = NSXPCListener.service()
         listener.delegate = delegate

@@ -1,19 +1,52 @@
 import Foundation
 
 /// Pure-Swift XLM-RoBERTa SentencePiece Unigram tokenizer (zero third-party dependencies).
-/// Loads a compact `<piece>\t<logprob>` vocab table exported from HuggingFace `tokenizer.json`
-/// and runs exact Viterbi maximum-likelihood Unigram segmentation matching `XLMRobertaTokenizerFast`.
+/// Supports zero-copy mmap'd binary vocabulary (`spm_vocab.bin`, <1 ms load, ~0 heap overhead)
+/// as well as legacy `<id>\t<logprob>\t<piece>` TSV tables, running exact Viterbi maximum-likelihood
+/// Unigram segmentation matching `XLMRobertaTokenizerFast`.
 public final class SentencePieceTokenizer: @unchecked Sendable {
     public let bosId: Int32 // <s>   = 0
     public let padId: Int32 // <pad> = 1
     public let eosId: Int32 // </s>  = 2
     public let unkId: Int32 // <unk> = 3
 
-    private let pieceToEntry: [String: (id: Int32, score: Float)]
+    private enum Storage {
+        case mappedBinary(data: Data, count: Int, blobOffset: Int)
+        case dictionary([String: (id: Int32, score: Float)])
+    }
+
+    private static let spmbMagic: UInt32 = 0x424D5053 // "SPMB"
+    private let storage: Storage
     private let maxPieceChars: Int
     private static let metaspace: Character = "\u{2581}" // ▁
 
     public init(vocabURL: URL) throws {
+        if vocabURL.pathExtension.lowercased() == "bin" {
+            let data = try Data(contentsOf: vocabURL, options: .mappedIfSafe)
+            guard data.count >= 16 else {
+                throw NSError(domain: "SentencePieceTokenizer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Truncated binary SentencePiece vocab"])
+            }
+            var magic: UInt32 = 0
+            var count: UInt32 = 0
+            var maxBytes: UInt32 = 0
+            data.withUnsafeBytes { raw in
+                magic = raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+                count = raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian
+                maxBytes = raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian
+            }
+            let blobOffset = 16 + Int(count) * 16
+            guard magic == Self.spmbMagic, count > 10_000, data.count >= blobOffset else {
+                throw NSError(domain: "SentencePieceTokenizer", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid binary SentencePiece vocab header"])
+            }
+            self.storage = .mappedBinary(data: data, count: Int(count), blobOffset: blobOffset)
+            self.maxPieceChars = min(max(Int(maxBytes), 16), 32)
+            self.bosId = Self.lookup(piece: "<s>", in: self.storage)?.id ?? 0
+            self.padId = Self.lookup(piece: "<pad>", in: self.storage)?.id ?? 1
+            self.eosId = Self.lookup(piece: "</s>", in: self.storage)?.id ?? 2
+            self.unkId = Self.lookup(piece: "<unk>", in: self.storage)?.id ?? 3
+            return
+        }
+
         let raw = try String(contentsOf: vocabURL, encoding: .utf8)
         var map: [String: (Int32, Float)] = [:]
         map.reserveCapacity(260_000)
@@ -48,12 +81,54 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
         guard map.count > 10_000 else {
             throw NSError(domain: "SentencePieceTokenizer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid SentencePiece vocab at \(vocabURL.path)"])
         }
-        self.pieceToEntry = map
+        self.storage = .dictionary(map)
         self.maxPieceChars = min(maxLen, 32)
         self.bosId = map["<s>"]?.0 ?? 0
         self.padId = map["<pad>"]?.0 ?? 1
         self.eosId = map["</s>"]?.0 ?? 2
         self.unkId = map["<unk>"]?.0 ?? 3
+    }
+
+    private static func lookup(piece: String, in storage: Storage) -> (id: Int32, score: Float)? {
+        switch storage {
+        case .dictionary(let map):
+            return map[piece]
+        case .mappedBinary(let data, let count, let blobOffset):
+            var target = piece
+            return target.withUTF8 { targetBuf in
+                guard let targetBase = targetBuf.baseAddress else { return nil }
+                let targetLen = targetBuf.count
+                return data.withUnsafeBytes { raw -> (id: Int32, score: Float)? in
+                    guard let base = raw.baseAddress else { return nil }
+                    let blobBase = base.advanced(by: blobOffset)
+                    var lo = 0
+                    var hi = count - 1
+                    while lo <= hi {
+                        let mid = (lo + hi) >> 1
+                        let recOff = 16 + mid * 16
+                        let pOff = Int(raw.loadUnaligned(fromByteOffset: recOff, as: UInt32.self).littleEndian)
+                        let pLen = Int(raw.loadUnaligned(fromByteOffset: recOff + 4, as: UInt16.self).littleEndian)
+                        let cmpLen = min(pLen, targetLen)
+                        let cmp = cmpLen > 0 ? memcmp(blobBase.advanced(by: pOff), targetBase, cmpLen) : 0
+                        if cmp == 0 && pLen == targetLen {
+                            let tid = Int32(littleEndian: raw.loadUnaligned(fromByteOffset: recOff + 8, as: Int32.self))
+                            let scoreBits = raw.loadUnaligned(fromByteOffset: recOff + 12, as: UInt32.self).littleEndian
+                            return (tid, Float(bitPattern: scoreBits))
+                        }
+                        if cmp < 0 || (cmp == 0 && pLen < targetLen) {
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
+                    }
+                    return nil
+                }
+            }
+        }
+    }
+
+    private func lookupPiece(_ piece: String) -> (id: Int32, score: Float)? {
+        Self.lookup(piece: piece, in: storage)
     }
 
     public func tokenizeToIds(_ text: String, maxTokens: Int = 512) -> [Int32] {
@@ -82,7 +157,7 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
 
     private func viterbiSegment(_ segment: String) -> [Int32] {
         // Fast path: whole word is in vocab
-        if let whole = pieceToEntry[segment] {
+        if let whole = lookupPiece(segment) {
             return [whole.id]
         }
         let chars = Array(segment)
@@ -105,7 +180,7 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
 
             for j in (i + 1)...maxEnd {
                 candidate.append(chars[j - 1])
-                if let entry = pieceToEntry[candidate] {
+                if let entry = lookupPiece(candidate) {
                     matchedAny = true
                     let candScore = baseScore + entry.score
                     if candScore > bestScore[j] {
@@ -147,7 +222,7 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
     /// XLM-RoBERTa single sequence encoding: `<s> tokens... </s> <pad>...` (`padId = 1`).
     public func encodeSingle(
         _ text: String,
-        bucketLengths: [Int] = [32, 64, 128, 256]
+        bucketLengths: [Int] = [32, 64, 128, 192, 256]
     ) -> SingleEncoding {
         let maxLen = bucketLengths.last ?? 256
         let tokens = tokenizeToIds(text, maxTokens: max(1, maxLen - 2))

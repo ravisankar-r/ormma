@@ -25,4 +25,6 @@ __pycache__/
 Models/*.mlmodelc/
 Models/*.emb4
 Models/spm_vocab.tsv
+Models/spm_vocab.bin
 Models/vocab.txt
+Models/qa_vocab.txt

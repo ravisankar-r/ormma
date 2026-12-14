@@ -64,6 +64,20 @@ public final class WordPieceTokenizer: @unchecked Sendable {
         public let sequenceLength: Int
     }
 
+    public struct QAPairEncoding: Sendable {
+        public let inputIds: [Int32]
+        public let attentionMask: [Int32]
+        public let tokenTypeIds: [Int32]
+        public let sequenceLength: Int
+        /// Start index of the first passage token in `inputIds`.
+        public let passageTokenStart: Int
+        /// Exclusive end index of the passage tokens in `inputIds`.
+        public let passageTokenEnd: Int
+        /// Exact UTF-16/Unicode character ranges `(startOffset, endOffset)` inside the original `passage`
+        /// corresponding to each token index in `0..<sequenceLength` (`nil` for query/special/pad tokens).
+        public let passageCharOffsets: [(start: Int, end: Int)?]
+    }
+
     public func encodeSingle(
         _ text: String,
         bucketLengths: [Int] = [64, 128, 256]
@@ -147,6 +161,147 @@ public final class WordPieceTokenizer: @unchecked Sendable {
             tokenTypeIds: tokenTypeIds,
             sequenceLength: seqLen
         )
+    }
+
+    /// Encodes `(query, passage)` for extractive SQuAD 2.0 QA while preserving exact character offset ranges
+    /// in the original `passage` for every passage token, enabling exact verbatim quote extraction.
+    public func encodePairForQA(
+        query: String,
+        passage: String,
+        bucketLengths: [Int] = [96, 160, 256, 384]
+    ) -> QAPairEncoding {
+        let maxLen = bucketLengths.last ?? 384
+        let maxQueryTokens = min(80, maxLen / 3)
+        let qTokens = tokenizeToIds(query, maxTokens: maxQueryTokens)
+        let passageBudget = max(16, maxLen - 3 - qTokens.count)
+        let pTokensWithOffsets = tokenizeToIdsWithOffsets(passage, maxTokens: passageBudget)
+
+        let needed = qTokens.count + pTokensWithOffsets.count + 3
+        let seqLen = bucketLengths.first(where: { $0 >= needed }) ?? maxLen
+
+        var inputIds = [Int32](repeating: padId, count: seqLen)
+        var attentionMask = [Int32](repeating: 0, count: seqLen)
+        var tokenTypeIds = [Int32](repeating: 0, count: seqLen)
+        var offsets: [(start: Int, end: Int)?] = Array(repeating: nil, count: seqLen)
+
+        var pos = 0
+        inputIds[pos] = clsId
+        attentionMask[pos] = 1
+        tokenTypeIds[pos] = 0
+        pos += 1
+
+        let qCopy = min(qTokens.count, max(0, seqLen - 3))
+        for i in 0..<qCopy {
+            inputIds[pos] = qTokens[i]
+            attentionMask[pos] = 1
+            tokenTypeIds[pos] = 0
+            pos += 1
+        }
+
+        inputIds[pos] = sepId
+        attentionMask[pos] = 1
+        tokenTypeIds[pos] = 0
+        pos += 1
+
+        let pStart = pos
+        let pCopy = min(pTokensWithOffsets.count, max(0, seqLen - pos - 1))
+        for i in 0..<pCopy {
+            inputIds[pos] = pTokensWithOffsets[i].id
+            attentionMask[pos] = 1
+            tokenTypeIds[pos] = 1
+            offsets[pos] = (pTokensWithOffsets[i].start, pTokensWithOffsets[i].end)
+            pos += 1
+        }
+        let pEnd = pos
+
+        if pos < seqLen {
+            inputIds[pos] = sepId
+            attentionMask[pos] = 1
+            tokenTypeIds[pos] = 1
+        }
+
+        return QAPairEncoding(
+            inputIds: inputIds,
+            attentionMask: attentionMask,
+            tokenTypeIds: tokenTypeIds,
+            sequenceLength: seqLen,
+            passageTokenStart: pStart,
+            passageTokenEnd: pEnd,
+            passageCharOffsets: offsets
+        )
+    }
+
+    private func tokenizeToIdsWithOffsets(_ text: String, maxTokens: Int) -> [(id: Int32, start: Int, end: Int)] {
+        guard !text.isEmpty, maxTokens > 0 else { return [] }
+        let scalars = Array(text.unicodeScalars)
+        // Map each scalar index to its UTF-16/Character offset in `text` (using Character offsets for Swift String slicing).
+        // Iterate by `Character` so offsets are direct `String.Index` distances in `text`.
+        let chars = Array(text)
+        var basicTokens: [(text: String, start: Int, end: Int)] = []
+        basicTokens.reserveCapacity(chars.count / 4 + 8)
+
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            let firstScalar = ch.unicodeScalars.first!
+            let v = firstScalar.value
+            if v == 0 || v == 0xFFFD || isControl(firstScalar) || isWhitespace(firstScalar) {
+                i += 1
+                continue
+            }
+            if isChineseChar(v) || isPunctuation(firstScalar) {
+                let norm = normalizeBasicPiece(String(ch))
+                if !norm.isEmpty {
+                    basicTokens.append((norm, i, i + 1))
+                }
+                i += 1
+                continue
+            }
+            let start = i
+            var rawPiece = String()
+            while i < chars.count {
+                let c = chars[i]
+                let sc = c.unicodeScalars.first!
+                let sv = sc.value
+                if sv == 0 || sv == 0xFFFD || isControl(sc) || isWhitespace(sc) || isChineseChar(sv) || isPunctuation(sc) {
+                    break
+                }
+                rawPiece.append(c)
+                i += 1
+            }
+            let norm = normalizeBasicPiece(rawPiece)
+            if !norm.isEmpty {
+                basicTokens.append((norm, start, i))
+            }
+        }
+        _ = scalars
+
+        var out: [(id: Int32, start: Int, end: Int)] = []
+        out.reserveCapacity(min(maxTokens, basicTokens.count * 2))
+        for tok in basicTokens {
+            if out.count >= maxTokens { break }
+            if let direct = vocab[tok.text] {
+                out.append((direct, tok.start, tok.end))
+                continue
+            }
+            let pieces = wordPieceSplit(tok.text)
+            for p in pieces {
+                if out.count >= maxTokens { break }
+                out.append((p, tok.start, tok.end))
+            }
+        }
+        return out
+    }
+
+    private func normalizeBasicPiece(_ raw: String) -> String {
+        let lowered = raw.lowercased().decomposedStringWithCanonicalMapping
+        var stripped = String()
+        stripped.reserveCapacity(lowered.count)
+        for scalar in lowered.unicodeScalars {
+            if scalar.properties.generalCategory == .nonspacingMark { continue }
+            stripped.unicodeScalars.append(scalar)
+        }
+        return stripped
     }
 
     // MARK: - Basic & WordPiece Helpers

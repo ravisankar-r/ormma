@@ -13,7 +13,7 @@ struct SidebarView: View {
     @Bindable var state: OrmmaAppState
     @State private var selection: SidebarSelection? = .home
     @State private var showAllHistory = false
-    @State private var isSyncingSelection = false
+    @State private var lastSyncedSelection: SidebarSelection?
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
@@ -136,7 +136,7 @@ struct SidebarView: View {
                 }
             }
 
-            if !state.history.isEmpty {
+            if state.historyRetention != .off && !state.history.isEmpty {
                 Section {
                     let visible = showAllHistory ? state.history : Array(state.history.prefix(12))
                     ForEach(visible) { entry in
@@ -190,7 +190,14 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .onChange(of: selection) { _, newSelection in
-            guard !isSyncingSelection, let newSelection else { return }
+            guard let newSelection else { return }
+            // SwiftUI fires onChange asynchronously on the next tick after programmatic `selection = target`;
+            // compare against `lastSyncedSelection` instead of a synchronous Bool so answer views never disappear (§6.1).
+            if let synced = lastSyncedSelection, synced == newSelection {
+                lastSyncedSelection = nil
+                return
+            }
+            lastSyncedSelection = nil
             switch newSelection {
             case .home:
                 state.startNewQuestion(resetScope: true)
@@ -236,18 +243,21 @@ struct SidebarView: View {
     private func syncSelectionFromState() {
         let target: SidebarSelection
         if let ans = state.currentAnswer,
+           state.historyRetention != .off,
            state.history.contains(where: { $0.id == ans.id }) {
             target = .history(ans.id)
         } else if let folderId = state.selectedFolderId {
             target = .folder(folderId)
         } else if let kind = state.selectedKind {
             target = .kind(kind)
+        } else if state.currentAnswer != nil || state.isSearching {
+            // Keep current non-home selection or avoid resetting an active unsaved answer to .home
+            target = .allFiles
         } else {
             target = .home
         }
         guard selection != target else { return }
-        isSyncingSelection = true
+        lastSyncedSelection = target
         selection = target
-        isSyncingSelection = false
     }
 }

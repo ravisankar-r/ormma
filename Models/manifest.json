@@ -1,38 +1,32 @@
 {
-  "architecture": "xlmr_split_emb4_fp16",
-  "vocab": "spm_vocab.tsv",
+  "architecture": "split_emb4_int8_squad2",
+  "vocab": "spm_vocab.bin",
   "vocab_size": 250002,
-  "vocab_size_mb": 5.32,
+  "vocab_size_mb": 6.28,
   "bi_encoder": {
     "source": "intfloat/multilingual-e5-small",
     "file": "OrmmaBiEncoder.mlmodelc",
     "embeddings_file": "OrmmaBiEncoder.emb4",
     "dimension": 384,
     "multilingual": true,
-    "query_prefix": "query: ",
-    "passage_prefix": "passage: ",
+    "quantization": "int8_weights_emb4",
     "enumerated_lengths": [
       32,
       64,
       128,
+      192,
       256
     ],
-    "model_size_mb": 41.13,
+    "model_size_mb": 20.79,
     "embeddings_size_mb": 51.51
   },
-  "cross_encoder": {
-    "source": "BAAI/bge-reranker-base",
-    "file": "OrmmaCrossEncoder.mlmodelc",
-    "embeddings_file": "OrmmaCrossEncoder.emb4",
-    "multilingual": false,
-    "uses_token_type_ids": false,
-    "enumerated_lengths": [
-      64,
-      128,
-      224
-    ],
-    "model_size_mb": 164.25,
-    "embeddings_size_mb": 103.0
+  "qa_reader": {
+    "source": "deepset/minilm-uncased-squad2",
+    "file": "OrmmaQAReader.mlmodelc",
+    "vocab_file": "qa_vocab.txt",
+    "quantization": "int8_weights",
+    "model_size_mb": 32.04
   },
-  "total_size_mb": 365.21
+  "total_size_mb": 110.84,
+  "sha256_files": 13
 }

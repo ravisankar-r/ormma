@@ -292,12 +292,15 @@ public enum AnswerStatus: String, Codable, Sendable {
 
 public enum AnswerEngineKind: Codable, Hashable, Sendable {
     case extractive
+    case appleFoundationModels
     case localLLM(model: String)
 
     public var displayName: String {
         switch self {
         case .extractive:
-            return "Matched Passages (On-Device)"
+            return "On-Device Extractive QA"
+        case .appleFoundationModels:
+            return "Apple Foundation Models (On-Device)"
         case .localLLM(let model):
             return "Local Model (\(model))"
         }
@@ -350,6 +353,16 @@ public protocol LocalAnswerGenerator: Sendable {
         question: String,
         citations: [Citation],
         config: LocalLLMConfig,
+        onPartialText: (@Sendable (String) -> Void)?
+    ) async throws -> String
+}
+
+/// Optional capability protocol for macOS 26 Apple Silicon on-device Foundation Models (P1(a)).
+public protocol OnDeviceFoundationModelGenerator: LocalAnswerGenerator {
+    var isAppleFoundationModelAvailable: Bool { get }
+    func synthesizeWithAppleFoundationModels(
+        question: String,
+        citations: [Citation],
         onPartialText: (@Sendable (String) -> Void)?
     ) async throws -> String
 }
@@ -673,15 +686,30 @@ public struct LocalLLMConfig: Codable, Hashable, Sendable {
     public var enabled: Bool
     public var endpointURL: String
     public var modelName: String
+    public var preferAppleFoundationModels: Bool
 
     public init(
         enabled: Bool = false,
         endpointURL: String = "http://127.0.0.1:11434",
-        modelName: String = "qwen2.5:3b"
+        modelName: String = "qwen2.5:3b",
+        preferAppleFoundationModels: Bool = true
     ) {
         self.enabled = enabled
         self.endpointURL = endpointURL
         self.modelName = modelName
+        self.preferAppleFoundationModels = preferAppleFoundationModels
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, endpointURL, modelName, preferAppleFoundationModels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.endpointURL = try c.decodeIfPresent(String.self, forKey: .endpointURL) ?? "http://127.0.0.1:11434"
+        self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "qwen2.5:3b"
+        self.preferAppleFoundationModels = try c.decodeIfPresent(Bool.self, forKey: .preferAppleFoundationModels) ?? true
     }
 
     /// Privacy invariant: local LLM requests may ONLY target loopback addresses.

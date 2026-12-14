@@ -13,6 +13,13 @@ public struct LicensePayload: Codable, Equatable, Hashable, Sendable {
         return email
     }
 
+    public var displayNameOrFallback: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if !buyerId.isEmpty { return buyerId }
+        return "Licensed User"
+    }
+
     public init(name: String, buyerId: String = "", email: String = "", edition: String = "Personal", issuedAt: String) {
         self.name = name
         self.buyerId = buyerId
@@ -68,18 +75,24 @@ public enum LicenseManager {
     public static let trialDocumentLimit = 250
     public static let purchaseURL = URL(string: "https://ormma.app/buy")!
 
-    /// Fallback development public key; release builds inject `OrmmaLicensePublicKey` via Info.plist / build configuration.
+    /// Fallback development public key is DEBUG-only; release builds MUST inject `OrmmaLicensePublicKey` via Info.plist (S3).
+    #if DEBUG
     public static let defaultPublicKeyBase64 = "4+UJJFIGPzkVouE7Tsr0lhVR9Seoyz51981Eeip4/BQ="
+    #endif
 
-    /// Active license public key loaded from app bundle Info.plist build configuration (falling back to dev key in local builds).
+    /// Active license public key loaded from app bundle Info.plist build configuration (fails closed in release if unset).
     public static var configuredPublicKeyBase64: String {
         if let infoVal = Bundle.main.infoDictionary?["OrmmaLicensePublicKey"] as? String {
             let trimmed = infoVal.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !trimmed.contains("REPLACE_WITH") {
+            if !trimmed.isEmpty && !trimmed.contains("REPLACE_WITH") && !trimmed.contains("DEV_PLACEHOLDER") {
                 return trimmed
             }
         }
+        #if DEBUG
         return defaultPublicKeyBase64
+        #else
+        return ""
+        #endif
     }
 
     /// Verifies a signed offline license string against the configured (or test-provided) Ed25519 public key.
@@ -118,8 +131,10 @@ public enum LicenseManager {
             return nil
         }
 
+        // S5: Allow buyerId-only privacy-minimal licenses (no personal name or email required).
         guard let payload = try? JSONDecoder().decode(LicensePayload.self, from: payloadData),
-              !payload.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              (!payload.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !payload.buyerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) else {
             return nil
         }
         return payload

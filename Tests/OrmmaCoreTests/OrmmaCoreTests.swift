@@ -1484,7 +1484,7 @@ final class OrmmaCoreTests: XCTestCase {
     }
 
     func testCoreMLWordPieceAndNeuralBiAndCrossEncoder() throws {
-        guard CoreMLBiEncoder.shared.isAvailable && CoreMLCrossEncoder.shared.isAvailable else {
+        guard CoreMLBiEncoder.shared.isAvailable && CoreMLExtractiveQAReader.shared.isAvailable else {
             throw XCTSkip("CoreML model bundle not present in this environment")
         }
 
@@ -1499,21 +1499,22 @@ final class OrmmaCoreTests: XCTestCase {
         let irrelSim = OnDeviceEmbedder.cosineSimilarity(qVec, irrelVec)
         XCTAssertGreaterThan(relSim, irrelSim + 0.06, "Neural bi-encoder must rank paraphrased match clearly higher than unrelated passage (\(relSim) vs \(irrelSim))")
 
-        let ceDirect = try XCTUnwrap(CoreMLCrossEncoder.shared.score(
+        let qaDirect = try XCTUnwrap(CoreMLExtractiveQAReader.shared.read(
             query: "What is the deductible on the home policy?",
             passage: "The annual deductible for the home insurance policy is $1,500 per occurrence."
         ))
-        let ceRel = try XCTUnwrap(CoreMLCrossEncoder.shared.score(
+        let qaRel = try XCTUnwrap(CoreMLExtractiveQAReader.shared.read(
             query: "What is the cancellation notice period?",
             passage: "Either party may terminate this agreement upon 30 days prior written notice."
         ))
-        let ceIrrel = try XCTUnwrap(CoreMLCrossEncoder.shared.score(
+        let qaIrrel = try XCTUnwrap(CoreMLExtractiveQAReader.shared.read(
             query: "What is the cancellation notice period?",
             passage: "Sourdough starter should be refreshed with rye flour every morning."
         ))
-        XCTAssertGreaterThan(ceDirect.logit, 0.8, "Cross-encoder should score direct factoid match strongly positive (got \(ceDirect.logit))")
-        XCTAssertGreaterThan(ceRel.logit, ceIrrel.logit + 5.0, "Cross-encoder must cleanly separate paraphrased match (\(ceRel.logit)) from unrelated text (\(ceIrrel.logit))")
-        XCTAssertLessThan(ceIrrel.logit, -6.0, "Cross-encoder should score unrelated passage deeply negative (got \(ceIrrel.logit))")
+        XCTAssertGreaterThan(qaDirect.margin, 1.0, "QA reader should score direct factoid match strongly positive (got \(qaDirect.margin))")
+        XCTAssertTrue(qaDirect.answerText.contains("1,500"), "Expected extracted span '$1,500', got '\(qaDirect.answerText)'")
+        XCTAssertGreaterThan(qaRel.margin, qaIrrel.margin + 5.0, "QA reader must cleanly separate paraphrased match (\(qaRel.margin)) from unrelated text (\(qaIrrel.margin))")
+        XCTAssertLessThan(qaIrrel.margin, -3.0, "QA reader should score unrelated passage clearly negative (got \(qaIrrel.margin))")
     }
 
     func testPDFWhiteTextOnDarkBannerPreservedWhileWhiteOnWhiteStripped() async throws {
@@ -2330,6 +2331,180 @@ final class OrmmaCoreTests: XCTestCase {
         let text = parsed?.document.fullText ?? ""
         XCTAssertTrue(text.contains("Columns: Item | Quantity | Unit Price | Total"), "Expected structured PDF table header, got:\n\(text)")
         XCTAssertTrue(text.contains("Item: Brass Hinges") && text.contains("Total: $74.00"), "Expected structured Row N mapping for aligned PDF table, got:\n\(text)")
+    }
+
+    // MARK: - World-Class v2 Verification Tests (P2, P3, P5, P8, S1, S4, F2, F6)
+
+    /// P8: Anti-example-leakage test — fails if any review-example literal appears anywhere in `Sources/`.
+    func testNoReviewExampleLiteralsInSources() throws {
+        let sourcesRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources", isDirectory: true)
+
+        let forbiddenLiterals = [
+            "dishwasher compressor",
+            "vhf channel",
+            "sleeping bag",
+            "larch cladding",
+            "hotel nord",
+            "k8s"
+        ]
+
+        let enumerator = FileManager.default.enumerator(at: sourcesRoot, includingPropertiesForKeys: nil)
+        var violations: [String] = []
+        while let fileURL = enumerator?.nextObject() as? URL {
+            guard fileURL.pathExtension == "swift" else { continue }
+            // Skip OrmmaEval benchmark corpus generator (which builds synthetic test documents, not engine logic)
+            if fileURL.path.contains("/Sources/OrmmaEval/") { continue }
+            let content = try String(contentsOf: fileURL, encoding: .utf8).lowercased()
+            for literal in forbiddenLiterals {
+                if content.contains(literal) {
+                    violations.append("\(fileURL.lastPathComponent) contains '\(literal)'")
+                }
+            }
+        }
+        XCTAssertTrue(violations.isEmpty, "Found forbidden example literals in Sources/: \(violations.joined(separator: ", "))")
+    }
+
+    /// P3: Multi-locale monetary expression recognition (24 formats: prefix/suffix symbols, NBSP, space-thousands, codes).
+    func testMonetaryAmountMultiLocaleFormats() {
+        let positiveExamples = [
+            "Total due: $40",
+            "Cost: $1,250.50",
+            "Price €350",
+            "Montant: 350 €",
+            "Montant: 350€",
+            "Loyer: 1 150 €",
+            "Loyer: 1\u{00A0}150\u{00A0}€",
+            "Loyer: 1\u{202F}150\u{202F}€",
+            "Rechnung: 350,00 €",
+            "Rechnung: 1.250,50 €",
+            "Fee paid: £160",
+            "Deposit: 160 £",
+            "Hotel: ¥18,500",
+            "Ticket: 18,500 ¥",
+            "Bill: ₹4,999",
+            "Total: USD 299",
+            "Total: 299 USD",
+            "Total: 299 EUR",
+            "Total: EUR 1 200",
+            "Cost: 450 CHF",
+            "Cost: CHF 450.00",
+            "Pris: 1 200 SEK",
+            "Pris: 850 NOK",
+            "Price: 250 dollars"
+        ]
+        for sample in positiveExamples {
+            XCTAssertTrue(AnswerEngine.containsMonetaryAmount(in: sample), "Expected monetary match for: \(sample)")
+        }
+
+        let negativeExamples = [
+            "Scheduled on 14 June 2026",
+            "Serial number FX-55012",
+            "Room 402 on floor 4"
+        ]
+        for sample in negativeExamples {
+            XCTAssertFalse(AnswerEngine.containsMonetaryAmount(in: sample), "Did NOT expect monetary match for: \(sample)")
+        }
+    }
+
+    /// P5: Deterministic grounded arithmetic over verified quoted amounts (and rejection of mismatched units).
+    func testGroundedNumericDifference() {
+        let diff = AnswerEngine.computeGroundedNumericDifference(
+            quoteA: "Monthly rent in 2024 was €950.",
+            quoteB: "Monthly rent in 2026 is €1,200."
+        )
+        XCTAssertNotNil(diff)
+        XCTAssertTrue(diff?.contains("250") == true && diff?.contains("increase") == true, "Unexpected diff: \(diff ?? "nil")")
+
+        let mismatched = AnswerEngine.computeGroundedNumericDifference(
+            quoteA: "Fee was €950.",
+            quoteB: "Fee was $1,200."
+        )
+        XCTAssertNil(mismatched, "Must refuse arithmetic across mismatched currencies")
+    }
+
+    /// S4: Raw `index.sqlite` must contain ZERO plaintext folder paths, document paths, filenames, or raw SHA-256 content hashes.
+    func testEncryptedMetadataAtRestAndKeyedContentHash() async throws {
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ormma-s4-\(UUID().uuidString)", isDirectory: true)
+        let folderDir = workDir.appendingPathComponent("SecretClientFolder_Z91", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let noteBody = "Confidential settlement memo for Helios Project: payout is €14,500."
+        let noteURL = folderDir.appendingPathComponent("Helios_Settlement_9914.md")
+        try noteBody.write(to: noteURL, atomically: true, encoding: .utf8)
+
+        let dbPath = workDir.appendingPathComponent("index.sqlite").path
+        let db = try OrmmaDatabase(path: dbPath)
+        let indexer = LibraryIndexer(database: db)
+        _ = try await indexer.addAndIndexFolder(at: folderDir)
+        try await db.checkpointWAL()
+
+        let rawDB = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        for sentinel in ["SecretClientFolder_Z91", "Helios_Settlement_9914.md", "Helios Project", "14,500"] {
+            XCTAssertNil(rawDB.range(of: Data(sentinel.utf8)), "S4 violation: plaintext '\(sentinel)' found in index.sqlite")
+        }
+
+        // Verify decrypted reads still return exact paths and names
+        let folders = try await db.listFolders()
+        XCTAssertEqual(folders.first?.displayName, "SecretClientFolder_Z91")
+        let docs = try await db.listDocuments()
+        XCTAssertEqual(docs.first?.path, noteURL.standardizedFileURL.path)
+        let statuses = try await db.listFileStatuses()
+        XCTAssertEqual(statuses.first?.fileName, "Helios_Settlement_9914.md")
+    }
+
+    /// S1 + F2: Compiled-in SHA-256 model integrity manifest & binary mmap SentencePiece vocab load cleanly.
+    func testBundledModelSHA256IntegrityAndBinaryVocab() throws {
+        guard let dir = CoreMLModelLocator.modelsDirectory() else {
+            throw XCTSkip("Bundled Models directory not present in test environment")
+        }
+        let check = CoreMLModelLocator.verifyAllBundledModels()
+        XCTAssertTrue(check.verified, "Bundled CoreML models failed compiled-in SHA-256 verification")
+        XCTAssertGreaterThanOrEqual(check.fileCount, 10)
+
+        if let spmBin = CoreMLModelLocator.spmVocabURL(in: dir), spmBin.pathExtension == "bin" {
+            let tok = try SentencePieceTokenizer(vocabURL: spmBin)
+            let ids = tok.tokenizeToIds("Hello world, Ormma offline search!")
+            XCTAssertGreaterThanOrEqual(ids.count, 4)
+        }
+    }
+
+    /// P2: MCP `ask_library` never throws away retrieved evidence on a refusal — returns `found: false`, `status: "passages"`, `answer: null`, `passages: [...]`.
+    func testMCPAskLibraryReturnsUnverifiedPassagesOnRefusal() async throws {
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ormma-p2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        try """
+        # Workshop Register
+        Bandsaw Model BS-400: Purchased 12 January 2023; blade width 12mm.
+        """.write(to: workDir.appendingPathComponent("workshop.md"), atomically: true, encoding: .utf8)
+
+        let db = try OrmmaDatabase(path: ":memory:")
+        let indexer = LibraryIndexer(database: db)
+        let folder = try await indexer.addAndIndexFolder(at: workDir)
+        try await db.setFolderMCPShared(id: folder.id, shared: true)
+
+        let mcp = OrmmaMCPHandler(database: db, enforceSharingPolicy: true)
+        let req = Data(#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"ask_library","arguments":{"question":"When does the Bandsaw Model BS-400 warranty expire?"}}}"#.utf8)
+        let respData = await mcp.handleMessageData(req)
+        XCTAssertNotNil(respData)
+
+        let outer = try JSONSerialization.jsonObject(with: respData!) as? [String: Any]
+        let content = ((outer?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+        let payload = try JSONSerialization.jsonObject(with: Data((content ?? "{}").utf8)) as? [String: Any]
+        XCTAssertEqual(payload?["found"] as? Bool, false)
+        XCTAssertEqual(payload?["status"] as? String, "passages")
+        XCTAssertTrue(payload?["answer"] is NSNull, "Unverified refusal must return answer=null")
+        let passages = payload?["passages"] as? [[String: Any]] ?? []
+        XCTAssertFalse(passages.isEmpty, "P2: Refusal must return top retrieved unverified passages instead of throwing them away")
+        XCTAssertEqual(passages.first?["verified"] as? Bool, false)
     }
 }
 
