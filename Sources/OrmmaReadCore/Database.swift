@@ -106,15 +106,45 @@ public struct ParsedDocumentInput: Sendable {
     }
 }
 
-/// Contiguous row-major int8 vector matrix for fast, low-memory exact cosine search (F-2, PERF-13, PERF-21).
+/// Contiguous row-major int8 vector matrix for fast, low-memory exact cosine search (F-2, PERF-13, PERF-21, P2-17).
+/// Uses 4-way unrolled `SIMD16<Int8>` block loads + widening into `SIMD16<Int32>` accumulators,
+/// and automatically builds a coarse-centroid IVF index once `count >= coarseIndexThreshold` (default 50,000).
 public struct QuantizedVectorMatrix: Sendable {
+    public struct CoarseClusterIndex: Sendable {
+        public let dimension: Int
+        public let clusterCount: Int
+        public let centroids: [Int8]        // clusterCount * dimension
+        public let buckets: [[Int]]         // row indices per cluster
+    }
+
     public let dimension: Int
     public let chunkIds: [Int64]
     public let documentKinds: [SourceKind]
     public let folderIds: [Int64]
     public let data: [Int8]
+    public let coarseIndex: CoarseClusterIndex?
 
     public var count: Int { chunkIds.count }
+
+    public init(
+        dimension: Int,
+        chunkIds: [Int64],
+        documentKinds: [SourceKind],
+        folderIds: [Int64],
+        data: [Int8],
+        coarseIndexThreshold: Int = 50_000
+    ) {
+        self.dimension = dimension
+        self.chunkIds = chunkIds
+        self.documentKinds = documentKinds
+        self.folderIds = folderIds
+        self.data = data
+        if dimension > 0, chunkIds.count >= coarseIndexThreshold, chunkIds.count >= 64, data.count == chunkIds.count * dimension {
+            self.coarseIndex = Self.buildCoarseIndex(data: data, rowCount: chunkIds.count, dimension: dimension)
+        } else {
+            self.coarseIndex = nil
+        }
+    }
 
     public static func quantize(_ vec: [Float]) -> [Int8] {
         var out = [Int8](repeating: 0, count: vec.count)
@@ -123,6 +153,165 @@ public struct QuantizedVectorMatrix: Sendable {
             out[j] = Int8(max(-127, min(127, Int(scaled))))
         }
         return out
+    }
+
+    @inline(__always)
+    private static func dotRowSIMD(
+        rowPtr: UnsafePointer<Int8>,
+        qSimdPtr: UnsafePointer<SIMD16<Int32>>,
+        qPtr: UnsafePointer<Int8>,
+        simdBlocks: Int,
+        dim: Int
+    ) -> Int32 {
+        let rawRow = UnsafeRawPointer(rowPtr)
+        var acc0 = SIMD16<Int32>.zero
+        var acc1 = SIMD16<Int32>.zero
+        var acc2 = SIMD16<Int32>.zero
+        var acc3 = SIMD16<Int32>.zero
+        var b = 0
+        while b + 3 < simdBlocks {
+            let v0 = rawRow.loadUnaligned(fromByteOffset: b * 16, as: SIMD16<Int8>.self)
+            let v1 = rawRow.loadUnaligned(fromByteOffset: (b + 1) * 16, as: SIMD16<Int8>.self)
+            let v2 = rawRow.loadUnaligned(fromByteOffset: (b + 2) * 16, as: SIMD16<Int8>.self)
+            let v3 = rawRow.loadUnaligned(fromByteOffset: (b + 3) * 16, as: SIMD16<Int8>.self)
+            acc0 &+= qSimdPtr[b] &* SIMD16<Int32>(truncatingIfNeeded: v0)
+            acc1 &+= qSimdPtr[b + 1] &* SIMD16<Int32>(truncatingIfNeeded: v1)
+            acc2 &+= qSimdPtr[b + 2] &* SIMD16<Int32>(truncatingIfNeeded: v2)
+            acc3 &+= qSimdPtr[b + 3] &* SIMD16<Int32>(truncatingIfNeeded: v3)
+            b &+= 4
+        }
+        while b < simdBlocks {
+            let v0 = rawRow.loadUnaligned(fromByteOffset: b * 16, as: SIMD16<Int8>.self)
+            acc0 &+= qSimdPtr[b] &* SIMD16<Int32>(truncatingIfNeeded: v0)
+            b &+= 1
+        }
+        var dot: Int32 = ((acc0 &+ acc1) &+ (acc2 &+ acc3)).wrappedSum()
+        var j = simdBlocks * 16
+        while j < dim {
+            dot &+= Int32(qPtr[j]) &* Int32(rowPtr[j])
+            j &+= 1
+        }
+        return dot
+    }
+
+    private static func packQuerySIMD(_ qInt: [Int8], simdBlocks: Int) -> [SIMD16<Int32>] {
+        var qSimd: [SIMD16<Int32>] = []
+        qSimd.reserveCapacity(simdBlocks)
+        qInt.withUnsafeBytes { raw in
+            for b in 0..<simdBlocks {
+                let v = raw.loadUnaligned(fromByteOffset: b * 16, as: SIMD16<Int8>.self)
+                qSimd.append(SIMD16<Int32>(truncatingIfNeeded: v))
+            }
+        }
+        return qSimd
+    }
+
+    /// Deterministic stride-seeded 1-pass spherical k-means clustering for 50k+ corpora (P2-17).
+    private static func buildCoarseIndex(data: [Int8], rowCount: Int, dimension: Int) -> CoarseClusterIndex {
+        let k = min(256, max(16, Int(Double(rowCount).squareRoot().rounded())))
+        let simdBlocks = dimension / 16
+
+        // 1. Deterministic stride-seeded initial centroids
+        var centroids = [Int8](repeating: 0, count: k * dimension)
+        for c in 0..<k {
+            let srcRow = (c * rowCount) / k
+            let srcBase = srcRow * dimension
+            let dstBase = c * dimension
+            for j in 0..<dimension {
+                centroids[dstBase + j] = data[srcBase + j]
+            }
+        }
+
+        // 2. Single refinement pass over a deterministic subsample (up to 12,000 rows) to center clusters quickly
+        let refineStep = max(1, rowCount / 12_000)
+        var sums = [Float](repeating: 0, count: k * dimension)
+        var counts = [Int](repeating: 0, count: k)
+        var centroidSimdBlocks: [[SIMD16<Int32>]] = (0..<k).map { c in
+            let slice = Array(centroids[(c * dimension)..<((c + 1) * dimension)])
+            return packQuerySIMD(slice, simdBlocks: simdBlocks)
+        }
+
+        data.withUnsafeBufferPointer { matBuf in
+            centroids.withUnsafeBufferPointer { cBuf in
+                guard let matPtr = matBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                var row = 0
+                while row < rowCount {
+                    let rowPtr = matPtr.advanced(by: row * dimension)
+                    var bestC = 0
+                    var bestDot = Int32.min
+                    for c in 0..<k {
+                        let dot = centroidSimdBlocks[c].withUnsafeBufferPointer { csBuf in
+                            dotRowSIMD(
+                                rowPtr: rowPtr,
+                                qSimdPtr: csBuf.baseAddress!,
+                                qPtr: cPtr.advanced(by: c * dimension),
+                                simdBlocks: simdBlocks,
+                                dim: dimension
+                            )
+                        }
+                        if dot > bestDot {
+                            bestDot = dot
+                            bestC = c
+                        }
+                    }
+                    counts[bestC] += 1
+                    let base = bestC * dimension
+                    for j in 0..<dimension {
+                        sums[base + j] += Float(rowPtr[j])
+                    }
+                    row += refineStep
+                }
+            }
+        }
+
+        for c in 0..<k where counts[c] > 0 {
+            let base = c * dimension
+            var normSq: Float = 0
+            for j in 0..<dimension {
+                let v = sums[base + j]
+                normSq += v * v
+            }
+            let invNorm = normSq > 1e-6 ? (127.0 / sqrt(normSq)) : 0
+            for j in 0..<dimension {
+                let scaled = (sums[base + j] * invNorm).rounded()
+                centroids[base + j] = Int8(max(-127, min(127, Int(scaled))))
+            }
+        }
+
+        // 3. Assign every row to its nearest refined centroid
+        centroidSimdBlocks = (0..<k).map { c in
+            let slice = Array(centroids[(c * dimension)..<((c + 1) * dimension)])
+            return packQuerySIMD(slice, simdBlocks: simdBlocks)
+        }
+        var buckets = [[Int]](repeating: [], count: k)
+        data.withUnsafeBufferPointer { matBuf in
+            centroids.withUnsafeBufferPointer { cBuf in
+                guard let matPtr = matBuf.baseAddress, let cPtr = cBuf.baseAddress else { return }
+                for row in 0..<rowCount {
+                    let rowPtr = matPtr.advanced(by: row * dimension)
+                    var bestC = 0
+                    var bestDot = Int32.min
+                    for c in 0..<k {
+                        let dot = centroidSimdBlocks[c].withUnsafeBufferPointer { csBuf in
+                            dotRowSIMD(
+                                rowPtr: rowPtr,
+                                qSimdPtr: csBuf.baseAddress!,
+                                qPtr: cPtr.advanced(by: c * dimension),
+                                simdBlocks: simdBlocks,
+                                dim: dimension
+                            )
+                        }
+                        if dot > bestDot {
+                            bestDot = dot
+                            bestC = c
+                        }
+                    }
+                    buckets[bestC].append(row)
+                }
+            }
+        }
+
+        return CoarseClusterIndex(dimension: dimension, clusterCount: k, centroids: centroids, buckets: buckets)
     }
 
     public func topK(
@@ -138,24 +327,47 @@ public struct QuantizedVectorMatrix: Sendable {
         let invScale = 1.0 / (127.0 * 127.0)
         var minDotThreshold = Int32((minSimilarity / invScale).rounded(.up))
 
-        // Keep a bounded top-K array instead of allocating/sorting up to 100k matches
         var top: [(chunkId: Int64, dot: Int32)] = []
         top.reserveCapacity(limit + 1)
 
-        // Pre-pack query into SIMD16<Int32> chunks once per query (eliminates inner-loop conversions)
         let simdBlocks = dimension / 16
-        var qSimd: [SIMD16<Int32>] = []
-        qSimd.reserveCapacity(simdBlocks)
-        for b in 0..<simdBlocks {
-            let base = b * 16
-            var v = SIMD16<Int32>()
-            for k in 0..<16 { v[k] = Int32(qInt[base + k]) }
-            qSimd.append(v)
-        }
-
+        let qSimd = Self.packQuerySIMD(qInt, simdBlocks: simdBlocks)
         let hasFilters = (kindFilter != nil) || (folderIdFilter != nil) || (allowedFolderIds != nil)
         let totalRows = chunkIds.count
         let dim = dimension
+
+        @inline(__always)
+        func considerRow(_ row: Int, matPtr: UnsafePointer<Int8>, qSimdPtr: UnsafePointer<SIMD16<Int32>>, qPtr: UnsafePointer<Int8>) {
+            if hasFilters {
+                if let kindFilter, documentKinds[row] != kindFilter { return }
+                if let folderIdFilter, folderIds[row] != folderIdFilter { return }
+                if let allowed = allowedFolderIds, !allowed.contains(folderIds[row]) { return }
+            }
+            let dot = Self.dotRowSIMD(
+                rowPtr: matPtr.advanced(by: row * dim),
+                qSimdPtr: qSimdPtr,
+                qPtr: qPtr,
+                simdBlocks: simdBlocks,
+                dim: dim
+            )
+            if dot > minDotThreshold {
+                if top.count < limit {
+                    top.append((chunkIds[row], dot))
+                    if top.count == limit {
+                        top.sort { $0.dot > $1.dot }
+                        minDotThreshold = max(minDotThreshold, top[limit - 1].dot)
+                    }
+                } else {
+                    var pos = limit - 1
+                    while pos > 0 && top[pos - 1].dot < dot {
+                        top[pos] = top[pos - 1]
+                        pos -= 1
+                    }
+                    top[pos] = (chunkIds[row], dot)
+                    minDotThreshold = max(minDotThreshold, top[limit - 1].dot)
+                }
+            }
+        }
 
         data.withUnsafeBufferPointer { matBuf in
             qInt.withUnsafeBufferPointer { qBuf in
@@ -164,71 +376,33 @@ public struct QuantizedVectorMatrix: Sendable {
                           let qPtr = qBuf.baseAddress,
                           let qSimdPtr = qSimdBuf.baseAddress else { return }
 
-                    for row in 0..<totalRows {
-                        if hasFilters {
-                            if let kindFilter, documentKinds[row] != kindFilter { continue }
-                            if let folderIdFilter, folderIds[row] != folderIdFilter { continue }
-                            if let allowed = allowedFolderIds, !allowed.contains(folderIds[row]) { continue }
-                        }
-
-                        let rowPtr = matPtr.advanced(by: row * dim)
-                        var acc0 = SIMD16<Int32>.zero
-                        var acc1 = SIMD16<Int32>.zero
-                        var b = 0
-                        while b + 1 < simdBlocks {
-                            let p0 = rowPtr.advanced(by: b * 16)
-                            let p1 = rowPtr.advanced(by: (b + 1) * 16)
-                            let r0 = SIMD16<Int32>(
-                                Int32(p0[0]), Int32(p0[1]), Int32(p0[2]), Int32(p0[3]),
-                                Int32(p0[4]), Int32(p0[5]), Int32(p0[6]), Int32(p0[7]),
-                                Int32(p0[8]), Int32(p0[9]), Int32(p0[10]), Int32(p0[11]),
-                                Int32(p0[12]), Int32(p0[13]), Int32(p0[14]), Int32(p0[15])
-                            )
-                            let r1 = SIMD16<Int32>(
-                                Int32(p1[0]), Int32(p1[1]), Int32(p1[2]), Int32(p1[3]),
-                                Int32(p1[4]), Int32(p1[5]), Int32(p1[6]), Int32(p1[7]),
-                                Int32(p1[8]), Int32(p1[9]), Int32(p1[10]), Int32(p1[11]),
-                                Int32(p1[12]), Int32(p1[13]), Int32(p1[14]), Int32(p1[15])
-                            )
-                            acc0 &+= qSimdPtr[b] &* r0
-                            acc1 &+= qSimdPtr[b + 1] &* r1
-                            b &+= 2
-                        }
-                        if b < simdBlocks {
-                            let p0 = rowPtr.advanced(by: b * 16)
-                            let r0 = SIMD16<Int32>(
-                                Int32(p0[0]), Int32(p0[1]), Int32(p0[2]), Int32(p0[3]),
-                                Int32(p0[4]), Int32(p0[5]), Int32(p0[6]), Int32(p0[7]),
-                                Int32(p0[8]), Int32(p0[9]), Int32(p0[10]), Int32(p0[11]),
-                                Int32(p0[12]), Int32(p0[13]), Int32(p0[14]), Int32(p0[15])
-                            )
-                            acc0 &+= qSimdPtr[b] &* r0
-                        }
-                        let sumVec = acc0 &+ acc1
-                        var dot: Int32 = sumVec.wrappedSum()
-                        var j = simdBlocks * 16
-                        while j < dim {
-                            dot &+= Int32(qPtr[j]) &* Int32(rowPtr[j])
-                            j &+= 1
-                        }
-
-                        if dot > minDotThreshold {
-                            if top.count < limit {
-                                top.append((chunkIds[row], dot))
-                                if top.count == limit {
-                                    top.sort { $0.dot > $1.dot }
-                                    minDotThreshold = max(minDotThreshold, top[limit - 1].dot)
-                                }
-                            } else {
-                                // Insert into sorted descending top-K
-                                var pos = limit - 1
-                                while pos > 0 && top[pos - 1].dot < dot {
-                                    top[pos] = top[pos - 1]
-                                    pos -= 1
-                                }
-                                top[pos] = (chunkIds[row], dot)
-                                minDotThreshold = max(minDotThreshold, top[limit - 1].dot)
+                    // Use coarse-centroid IVF probing when built (50k+ rows) and filters are not narrowly scoped
+                    if let coarse = coarseIndex, folderIdFilter == nil, kindFilter == nil {
+                        var clusterScores: [(cluster: Int, dot: Int32)] = []
+                        clusterScores.reserveCapacity(coarse.clusterCount)
+                        coarse.centroids.withUnsafeBufferPointer { cBuf in
+                            guard let cPtr = cBuf.baseAddress else { return }
+                            for c in 0..<coarse.clusterCount {
+                                let dot = Self.dotRowSIMD(
+                                    rowPtr: cPtr.advanced(by: c * dim),
+                                    qSimdPtr: qSimdPtr,
+                                    qPtr: qPtr,
+                                    simdBlocks: simdBlocks,
+                                    dim: dim
+                                )
+                                clusterScores.append((c, dot))
                             }
+                        }
+                        clusterScores.sort { $0.dot > $1.dot }
+                        let nprobe = min(coarse.clusterCount, max(8, coarse.clusterCount / 5))
+                        for p in 0..<nprobe {
+                            for row in coarse.buckets[clusterScores[p].cluster] {
+                                considerRow(row, matPtr: matPtr, qSimdPtr: qSimdPtr, qPtr: qPtr)
+                            }
+                        }
+                    } else {
+                        for row in 0..<totalRows {
+                            considerRow(row, matPtr: matPtr, qSimdPtr: qSimdPtr, qPtr: qPtr)
                         }
                     }
                 }

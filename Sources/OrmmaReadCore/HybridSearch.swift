@@ -1,6 +1,74 @@
 import Foundation
 import NaturalLanguage
 
+/// Explicit temporal recency & sender metadata hints extracted from natural queries (P2-14).
+public struct QueryMetadataHints: Sendable, Equatable {
+    public let modifiedAfter: Date?
+    public let modifiedBefore: Date?
+    public let senderHint: String?
+    public let preferredKind: SourceKind?
+
+    public var isEmpty: Bool {
+        modifiedAfter == nil && modifiedBefore == nil && senderHint == nil && preferredKind == nil
+    }
+
+    public static func extract(from query: String, now: Date = Date()) -> QueryMetadataHints {
+        let lower = query.lowercased()
+        let cal = Calendar.current
+        var modifiedAfter: Date?
+        var modifiedBefore: Date?
+        var senderHint: String?
+        var preferredKind: SourceKind?
+
+        // 1. Explicit file-recency cues (strictly anchored to editing/recency phrases so historical dates inside docs aren't misread)
+        if lower.range(of: #"\b(?:edited|modified|updated|saved|created|sent|received|from)\s+today\b"#, options: .regularExpression) != nil {
+            modifiedAfter = cal.startOfDay(for: now)
+        } else if lower.range(of: #"\b(?:edited|modified|updated|saved|created|sent|received|from)\s+(?:yesterday)\b"#, options: .regularExpression) != nil {
+            let todayStart = cal.startOfDay(for: now)
+            modifiedAfter = cal.date(byAdding: .day, value: -1, to: todayStart)
+            modifiedBefore = todayStart
+        } else if lower.range(of: #"\b(?:edited|modified|updated|saved|created|sent|received|from)\s+(?:this\s+week|the\s+past\s+week|past\s+7\s+days)\b"#, options: .regularExpression) != nil {
+            modifiedAfter = cal.date(byAdding: .day, value: -7, to: now)
+        } else if lower.range(of: #"\b(?:edited|modified|updated|saved|created|sent|received|from)\s+last\s+week\b"#, options: .regularExpression) != nil {
+            modifiedAfter = cal.date(byAdding: .day, value: -14, to: now)
+            modifiedBefore = cal.date(byAdding: .day, value: -6, to: now)
+        } else if lower.range(of: #"\b(?:edited|modified|updated|saved|created|sent|received|from)\s+(?:this\s+month|the\s+past\s+month|past\s+30\s+days)\b"#, options: .regularExpression) != nil {
+            modifiedAfter = cal.date(byAdding: .day, value: -31, to: now)
+        } else if lower.range(of: #"\b(?:edited|modified|updated|saved|created|sent|received|from)\s+last\s+month\b"#, options: .regularExpression) != nil {
+            modifiedAfter = cal.date(byAdding: .day, value: -62, to: now)
+            modifiedBefore = cal.date(byAdding: .day, value: -28, to: now)
+        }
+
+        // 2. Explicit email/message sender cues ("emails from Clara", "message from Dr. Vance")
+        let senderPattern = #"\b(?:email|emails|mail|mails|message|messages)\s+from\s+([A-Za-z][A-Za-z'\-\.]*(?:\s+[A-Z][A-Za-z'\-\.]*)?)"#
+        if let regex = try? NSRegularExpression(pattern: senderPattern, options: []),
+           let match = regex.firstMatch(in: query, range: NSRange(query.startIndex..<query.endIndex, in: query)),
+           let range = Range(match.range(at: 1), in: query) {
+            let candidate = String(query[range])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let stopAfter: Set<String> = [
+                "last", "this", "today", "yesterday", "in", "on", "about", "regarding", "with", "for",
+                "say", "says", "said", "mention", "mentioned", "asking", "regarding", "sent", "received"
+            ]
+            let cleanedWords = candidate.split(whereSeparator: { $0.isWhitespace })
+                .map(String.init)
+                .prefix(while: { !stopAfter.contains($0.lowercased()) })
+            let name = cleanedWords.joined(separator: " ")
+            if name.count >= 2 {
+                senderHint = IndexCryptoStore.foldToken(name)
+                preferredKind = .email
+            }
+        }
+
+        return QueryMetadataHints(
+            modifiedAfter: modifiedAfter,
+            modifiedBefore: modifiedBefore,
+            senderHint: senderHint,
+            preferredKind: preferredKind
+        )
+    }
+}
+
 public struct HybridSearchEngine: Sendable {
     private let database: OrmmaDatabase
     private let embedder: OnDeviceEmbedder
@@ -27,6 +95,7 @@ public struct HybridSearchEngine: Sendable {
         let uniqueStems = Array(Set(contentTerms.map { TextTokenizer.stem(IndexCryptoStore.foldToken($0)) }))
         let quotedPhrases = TextTokenizer.extractQuotedPhrases(from: trimmed)
         let queryLang = OnDeviceEmbedder.detectLanguage(for: trimmed)
+        let metadataHints = QueryMetadataHints.extract(from: trimmed)
 
         // 1. Lexical retrieval via HMAC-blind-indexed contentless FTS5 (F-3 / PERF-22):
         //    - Run strict AND first with native FTS5 ORDER BY rank.
@@ -263,6 +332,31 @@ public struct HybridSearchEngine: Sendable {
             let bodyMatchedStems = uniqueStems.filter { bodyStems.contains($0) || bodyFolded.contains($0) }.count
             let bodyBonus = uniqueStems.isEmpty ? 0.0 : 0.22 * (Double(bodyMatchedStems) / Double(uniqueStems.count))
 
+            var metadataBonus = 0.0
+            if !metadataHints.isEmpty {
+                if let sender = metadataHints.senderHint {
+                    let authorFolded = IndexCryptoStore.foldToken(chunk.documentAuthor ?? "")
+                    if !authorFolded.isEmpty && authorFolded.contains(sender) {
+                        metadataBonus += 0.22
+                    } else if chunk.documentKind == .email {
+                        metadataBonus -= 0.04
+                    }
+                }
+                if let prefKind = metadataHints.preferredKind, chunk.documentKind == prefKind {
+                    metadataBonus += 0.06
+                }
+                if metadataHints.modifiedAfter != nil || metadataHints.modifiedBefore != nil,
+                   let docDate = chunk.documentDate {
+                    let afterOK = metadataHints.modifiedAfter.map { docDate >= $0 } ?? true
+                    let beforeOK = metadataHints.modifiedBefore.map { docDate <= $0 } ?? true
+                    if afterOK && beforeOK {
+                        metadataBonus += 0.18
+                    } else {
+                        metadataBonus -= 0.12
+                    }
+                }
+            }
+
             let combined: Double
             if usesNeural {
                 // Calibrate dense cosine into [0, 1] per active bi-encoder family:
@@ -277,7 +371,8 @@ public struct HybridSearchEngine: Sendable {
                     (0.16 * termCoverage) +
                     (0.14 * normBM25 * (rawBM25 > 0 ? 1.0 : 0.0)) +
                     (0.12 * (uniqueStems.isEmpty ? 0.0 : Double(bodyMatchedStems) / Double(uniqueStems.count))) +
-                    phraseBonus
+                    phraseBonus +
+                    metadataBonus
             } else {
                 combined =
                     (0.26 * termCoverage) +
@@ -285,7 +380,8 @@ public struct HybridSearchEngine: Sendable {
                     (0.20 * max(0.0, semSim)) +
                     (0.20 * rrfNorm) +
                     phraseBonus +
-                    bodyBonus
+                    bodyBonus +
+                    metadataBonus
             }
 
             hits.append(SearchHit(

@@ -92,6 +92,7 @@ final class OrmmaAppState {
     var preliminaryHits: [PreliminarySourceHit] = []
     var streamingPreview: String = ""
     var currentAnswer: AnswerResult?
+    var threadHistory: [AnswerResult] = []
     var isSearching: Bool = false
     var focusSearchTrigger: Int = 0
     var quickAskFocusTrigger: Int = 0
@@ -571,11 +572,36 @@ final class OrmmaAppState {
 
     func clearDocumentFocus() {
         focusedDocuments = []
+        threadHistory = []
     }
 
     func focusOnDocuments(_ docs: [(id: Int64, title: String)]) {
         focusedDocuments = docs
         focusSearchTrigger += 1
+    }
+
+    /// P2-16: Scopes follow-up questions to the unique documents cited in the current answer.
+    func focusOnCurrentAnswerCitations() {
+        guard let answer = currentAnswer, !answer.citations.isEmpty else { return }
+        var seen = Set<Int64>()
+        var docs: [(id: Int64, title: String)] = []
+        for cite in answer.citations {
+            if seen.insert(cite.chunk.documentId).inserted {
+                docs.append((id: cite.chunk.documentId, title: cite.chunk.documentTitle))
+            }
+        }
+        guard !docs.isEmpty else { return }
+        focusedDocuments = docs
+        selectedFolderId = nil
+        selectedKind = nil
+        focusSearchTrigger += 1
+    }
+
+    func restoreThreadAnswer(_ previous: AnswerResult) {
+        currentAnswer = previous
+        if previous.hasGroundedPassages, isInspectorVisible, let first = previous.citations.first {
+            Task { await inspectCitation(first) }
+        }
     }
 
     private func enqueueFolders(_ urls: [URL]) {
@@ -878,6 +904,15 @@ final class OrmmaAppState {
         let query = (explicitQuestion ?? questionDraft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, databaseFatalError == nil, let answerEngine else { return }
 
+        // P2-16: Preserve previous answer in the scoped follow-up thread when asking within focused documents.
+        if !focusedDocuments.isEmpty,
+           let prior = currentAnswer,
+           !threadHistory.contains(where: { $0.id == prior.id }) {
+            threadHistory.append(prior)
+        } else if focusedDocuments.isEmpty {
+            threadHistory = []
+        }
+
         searchTask?.cancel()
         let searchId = UUID()
         activeSearchId = searchId
@@ -968,6 +1003,7 @@ final class OrmmaAppState {
             focusedDocuments = []
         }
         currentAnswer = nil
+        threadHistory = []
         pendingQuestion = nil
         preliminaryHits = []
         streamingPreview = ""
@@ -996,6 +1032,7 @@ final class OrmmaAppState {
 
     func restoreHistory(_ entry: HistoryEntry) {
         searchTask?.cancel()
+        threadHistory = []
         currentAnswer = entry.result
         pendingQuestion = nil
         selectedCitation = nil
@@ -1490,6 +1527,7 @@ final class OrmmaAppState {
         selectedFolderId = nil
         selectedKind = nil
         focusedDocuments = []
+        threadHistory = []
         preliminaryHits = []
         currentAnswer = nil
         selectedCitation = nil

@@ -2032,11 +2032,14 @@ final class OrmmaCoreTests: XCTestCase {
         }
 
         if CoreMLCrossEncoder.shared.isAvailable {
-            let scores = CoreMLCrossEncoder.shared.scoreAll(
-                query: "How often does the backup generator need oil replacement?",
-                passages: texts
-            )
+            let query = "How often does the backup generator need oil replacement?"
+            let scores = CoreMLCrossEncoder.shared.scoreAll(query: query, passages: texts)
             XCTAssertEqual(scores.count, texts.count)
+            for (idx, text) in texts.enumerated() {
+                let single = try XCTUnwrap(CoreMLCrossEncoder.shared.score(query: query, passage: text))
+                let batch = try XCTUnwrap(scores[idx])
+                XCTAssertEqual(batch.logit, single.logit, accuracy: 0.02, "Batched cross-encoder logit must match single logit for index \(idx)")
+            }
             let s0 = try XCTUnwrap(scores[0]?.logit)
             let s1 = try XCTUnwrap(scores[1]?.logit)
             let s2 = try XCTUnwrap(scores[2]?.logit)
@@ -2137,6 +2140,196 @@ final class OrmmaCoreTests: XCTestCase {
             saveToHistory: false
         )
         XCTAssertFalse(scopedMiss.hasGroundedPassages, "Document focus filter must exclude passages from unfocused files")
+    }
+
+    // MARK: - P2 Tests (Query Decomposition, Metadata Filters, SIMD/IVF Search, PDF Table Reconstruction)
+
+    func testDualClauseAndComparativeQueryDecomposition() async throws {
+        // 1. Syntactic decomposition unit checks
+        let dualThe = QuestionAnalyzer.decomposeDualQuery("What are the deposit amount and the cancellation deadline for the workshop?")
+        XCTAssertEqual(dualThe?.count, 2)
+        XCTAssertTrue(dualThe?[0].lowercased().contains("deposit amount") == true)
+        XCTAssertTrue(dualThe?[0].lowercased().contains("workshop") == true, "Shared suffix should propagate to first sub-query")
+        XCTAssertTrue(dualThe?[1].lowercased().contains("cancellation deadline") == true)
+
+        let twoWh = QuestionAnalyzer.decomposeDualQuery("What is the studio Wi-Fi password and when does the gate lock?")
+        XCTAssertEqual(twoWh?.count, 2)
+
+        let compare = QuestionAnalyzer.decomposeDualQuery("Compare the annual pricing of Plan Alpha vs Plan Beta")
+        XCTAssertEqual(compare?.count, 2)
+        XCTAssertTrue(compare?[0].lowercased().contains("annual pricing") == true)
+        XCTAssertTrue(compare?[1].lowercased().contains("annual pricing") == true)
+
+        // 2. End-to-end dual-clause retrieval across 2 separate files
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-dual-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try "# Workshop Billing\n\nThe required deposit amount for the pottery workshop is $140 payable on registration.\n".write(
+            to: dir.appendingPathComponent("billing.md"), atomically: true, encoding: .utf8
+        )
+        try "# Workshop Cancellation Policy\n\nThe cancellation deadline for the pottery workshop is 7 days before the opening session.\n".write(
+            to: dir.appendingPathComponent("cancellation.md"), atomically: true, encoding: .utf8
+        )
+
+        let db = try OrmmaDatabase(path: dir.appendingPathComponent("dual.sqlite").path)
+        let folder = try await db.addFolder(path: dir.path)
+        let indexer = LibraryIndexer(database: db)
+        _ = try await indexer.indexFolderWithSummary(folder)
+
+        let engine = AnswerEngine(database: db)
+        let merged = try await engine.ask(
+            question: "What are the deposit amount and the cancellation deadline for the pottery workshop?",
+            saveToHistory: false
+        )
+        XCTAssertEqual(merged.status, .answered)
+        XCTAssertGreaterThanOrEqual(merged.citations.count, 2, "Dual-clause question spanning two files should merge citations from both")
+        let citedText = merged.citations.map(\.chunk.text).joined(separator: " ")
+        XCTAssertTrue(citedText.contains("$140"))
+        XCTAssertTrue(citedText.contains("7 days"))
+    }
+
+    func testQueryMetadataHintsExtractionAndBoosting() async throws {
+        let now = Date()
+        let senderHints = QueryMetadataHints.extract(from: "What did emails from Clara say about the studio lease?", now: now)
+        XCTAssertEqual(senderHints.senderHint, "clara")
+        XCTAssertEqual(senderHints.preferredKind, .email)
+        XCTAssertNil(senderHints.modifiedAfter)
+
+        let recencyHints = QueryMetadataHints.extract(from: "Show notes edited this week about onboarding", now: now)
+        XCTAssertNotNil(recencyHints.modifiedAfter)
+        XCTAssertNil(recencyHints.modifiedBefore)
+
+        // Historical date inside document text must NOT trigger a file-recency filter!
+        let historical = QueryMetadataHints.extract(from: "What was the invoice total in March 2024?", now: now)
+        XCTAssertTrue(historical.isEmpty)
+
+        // Verify sender boosting ranks Clara's email above another sender's email on the same topic
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-meta-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try """
+        From: Marcus Reid <marcus@example.com>
+        To: Team <team@example.com>
+        Subject: Studio Lease Update
+        Date: Mon, 02 Mar 2026 09:00:00 +0000
+
+        The studio lease renewal review starts on Tuesday afternoon.
+        """.write(to: dir.appendingPathComponent("marcus.eml"), atomically: true, encoding: .utf8)
+
+        try """
+        From: Clara Jensen <clara@example.com>
+        To: Team <team@example.com>
+        Subject: Studio Lease Update
+        Date: Mon, 02 Mar 2026 10:00:00 +0000
+
+        The studio lease monthly rent will remain $2,400 through December.
+        """.write(to: dir.appendingPathComponent("clara.eml"), atomically: true, encoding: .utf8)
+
+        let db = try OrmmaDatabase(path: dir.appendingPathComponent("meta.sqlite").path)
+        let folder = try await db.addFolder(path: dir.path)
+        let indexer = LibraryIndexer(database: db)
+        _ = try await indexer.indexFolderWithSummary(folder)
+
+        let search = HybridSearchEngine(database: db)
+        let hits = try await search.search(query: "emails from Clara about the studio lease", limit: 5)
+        XCTAssertFalse(hits.isEmpty)
+        XCTAssertTrue(hits[0].chunk.documentAuthor?.lowercased().contains("clara") == true, "Sender hint should boost Clara's email to #1")
+    }
+
+    func testQuantizedVectorMatrixSIMDAndCoarseIVFParity() {
+        let dim = 384
+        let count = 256
+        var chunkIds: [Int64] = []
+        var kinds: [SourceKind] = []
+        var folderIds: [Int64] = []
+        var flatData: [Int8] = []
+        flatData.reserveCapacity(count * dim)
+
+        // Build deterministic normalized pseudo-random vectors
+        var seed: UInt64 = 0x5EED_CAFE_1234_5678
+        func nextFloat() -> Float {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let bits = Double((seed >> 33) & 0x7FFFFFFF) / Double(0x7FFFFFFF)
+            return Float(bits * 2.0 - 1.0)
+        }
+        func normalize(_ v: [Float]) -> [Float] {
+            let norm = sqrt(v.reduce(0.0) { $0 + $1 * $1 })
+            return norm > 0 ? v.map { $0 / norm } : v
+        }
+
+        var plantedTarget: [Float] = []
+        for i in 0..<count {
+            chunkIds.append(Int64(i + 1))
+            kinds.append(.note)
+            folderIds.append(1)
+            let vec = normalize((0..<dim).map { _ in nextFloat() })
+            if i == 137 { plantedTarget = vec }
+            flatData.append(contentsOf: QuantizedVectorMatrix.quantize(vec))
+        }
+
+        let exactMatrix = QuantizedVectorMatrix(
+            dimension: dim, chunkIds: chunkIds, documentKinds: kinds, folderIds: folderIds,
+            data: flatData, coarseIndexThreshold: 100_000
+        )
+        let ivfMatrix = QuantizedVectorMatrix(
+            dimension: dim, chunkIds: chunkIds, documentKinds: kinds, folderIds: folderIds,
+            data: flatData, coarseIndexThreshold: 64
+        )
+        XCTAssertNil(exactMatrix.coarseIndex)
+        XCTAssertNotNil(ivfMatrix.coarseIndex)
+
+        let exactTop = exactMatrix.topK(queryVector: plantedTarget, limit: 5)
+        let ivfTop = ivfMatrix.topK(queryVector: plantedTarget, limit: 5)
+        XCTAssertEqual(exactTop.first?.chunkId, 138, "SIMD scan must find exact planted vector at #1")
+        XCTAssertEqual(ivfTop.first?.chunkId, 138, "Coarse IVF scan must also find planted vector at #1")
+        XCTAssertEqual(exactTop.first?.sim ?? 0, ivfTop.first?.sim ?? -1, accuracy: 1e-6)
+    }
+
+    func testLayoutAwarePDFTableReconstruction() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-pdftbl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pdfURL = dir.appendingPathComponent("invoice-table.pdf")
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(url: pdfURL as CFURL),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            XCTFail("Could not create CGContext for synthetic PDF")
+            return
+        }
+        ctx.beginPDFPage(nil)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.black
+        ]
+        NSString(string: "Invoice #4092 Summary").draw(at: NSPoint(x: 50, y: 730), withAttributes: attrs)
+        let rows: [[String]] = [
+            ["Item", "Quantity", "Unit Price", "Total"],
+            ["Cedar Plank", "12", "$18.50", "$222.00"],
+            ["Brass Hinges", "8", "$9.25", "$74.00"],
+            ["Marine Varnish", "3", "$34.00", "$102.00"]
+        ]
+        let colX: [CGFloat] = [50, 210, 320, 440]
+        for (rIdx, row) in rows.enumerated() {
+            let y: CGFloat = 680 - CGFloat(rIdx) * 22
+            for (cIdx, cell) in row.enumerated() {
+                NSString(string: cell).draw(at: NSPoint(x: colX[cIdx], y: y), withAttributes: attrs)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let parsed = await DocumentParser.parse(url: pdfURL, computeEmbeddings: false)
+        XCTAssertNotNil(parsed)
+        let text = parsed?.document.fullText ?? ""
+        XCTAssertTrue(text.contains("Columns: Item | Quantity | Unit Price | Total"), "Expected structured PDF table header, got:\n\(text)")
+        XCTAssertTrue(text.contains("Item: Brass Hinges") && text.contains("Total: $74.00"), "Expected structured Row N mapping for aligned PDF table, got:\n\(text)")
     }
 }
 
