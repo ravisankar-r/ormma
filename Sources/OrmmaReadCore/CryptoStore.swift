@@ -8,6 +8,10 @@ import Foundation
 public final class IndexCryptoStore: @unchecked Sendable {
     private let encryptionKey: SymmetricKey
     private let ftsHmacKey: SymmetricKey
+    private let metadataHmacKey: SymmetricKey
+    private let cacheLock = NSLock()
+    private var blindTokenCache: [String: String] = [:]
+    private static let hexUTF8: [UInt8] = Array("0123456789abcdef".utf8)
     /// True if this initializer generated a brand-new key file on disk (used by OrmmaDatabase to detect key loss on existing DBs).
     public let createdNewKeyFile: Bool
 
@@ -81,6 +85,41 @@ public final class IndexCryptoStore: @unchecked Sendable {
             info: Data("ormma.v3.hmac.fts5".utf8),
             outputByteCount: 32
         )
+        self.metadataHmacKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: rootKey,
+            info: Data("ormma.v4.hmac.metadata".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    /// Computes a keyed HMAC-SHA256 hex digest for file content hashes or path uniqueness lookups (S4),
+    /// preventing an attacker with a copy of `index.sqlite` from confirming known files by unkeyed SHA-256.
+    public func keyedMetadataHash(_ input: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(input.utf8), using: metadataHmacKey)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in mac {
+            bytes.append(Self.hexUTF8[Int(byte >> 4)])
+            bytes.append(Self.hexUTF8[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public func keyedMetadataHash(_ data: Data) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: data, using: metadataHmacKey)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in mac {
+            bytes.append(Self.hexUTF8[Int(byte >> 4)])
+            bytes.append(Self.hexUTF8[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    public func clearBlindTokenCache() {
+        cacheLock.lock()
+        blindTokenCache.removeAll(keepingCapacity: false)
+        cacheLock.unlock()
     }
 
     public static func keyFileURL(for databasePath: String) -> URL {
@@ -181,19 +220,34 @@ public final class IndexCryptoStore: @unchecked Sendable {
     // MARK: - Keyed HMAC-SHA256 Blind Indexing for Contentless FTS5 (Zero Plaintext Tokens)
 
     /// Maps a single normalized token (any language/script) into a deterministic ASCII blind-index token.
+    /// Memoized in memory (F5) with a stack-style byte buffer to cut indexing HMAC overhead by ~5-8x.
     public func blindToken(for normalizedToken: String) -> String {
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(normalizedToken.utf8), using: ftsHmacKey)
-        var out = "k"
-        out.reserveCapacity(13)
-        let hexChars = Array("0123456789abcdef".utf8)
-        var count = 0
-        for byte in mac {
-            out.append(Character(UnicodeScalar(hexChars[Int(byte >> 4)])))
-            out.append(Character(UnicodeScalar(hexChars[Int(byte & 0x0F)])))
-            count += 1
-            if count == 6 { break }
+        cacheLock.lock()
+        if let cached = blindTokenCache[normalizedToken] {
+            cacheLock.unlock()
+            return cached
         }
-        return out
+        cacheLock.unlock()
+
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(normalizedToken.utf8), using: ftsHmacKey)
+        var bytes = [UInt8](repeating: 0, count: 13)
+        bytes[0] = 0x6B // 'k'
+        var idx = 1
+        for byte in mac {
+            bytes[idx] = Self.hexUTF8[Int(byte >> 4)]
+            bytes[idx + 1] = Self.hexUTF8[Int(byte & 0x0F)]
+            idx += 2
+            if idx == 13 { break }
+        }
+        let token = String(decoding: bytes, as: UTF8.self)
+
+        cacheLock.lock()
+        if blindTokenCache.count >= 120_000 {
+            blindTokenCache.removeAll(keepingCapacity: true)
+        }
+        blindTokenCache[normalizedToken] = token
+        cacheLock.unlock()
+        return token
     }
 
     /// Blind-indexed FTS5 scope tokens for in-index folder/kind filtering (P1-1).

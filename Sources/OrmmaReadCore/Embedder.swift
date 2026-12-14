@@ -121,6 +121,29 @@ public final class OnDeviceEmbedder: @unchecked Sendable {
         return embedFallback(cleaned)
     }
 
+    /// Single canonical passage embedding input builder shared by both inline parsing and Phase-2 deferred embedding
+    /// so a file always gets the exact same vector regardless of batch size (F5 correctness fix).
+    public static func contextualEmbedInput(
+        title: String,
+        kind: SourceKind,
+        heading: String?,
+        author: String?,
+        extraMeta: String? = nil,
+        text: String
+    ) -> String {
+        var meta: [String] = ["Document: \(title)", "Type: \(kind.singularName)"]
+        if let heading, !heading.isEmpty, heading.caseInsensitiveCompare(title) != .orderedSame {
+            meta.append("Section: \(heading)")
+        }
+        if let author, !author.isEmpty {
+            meta.append("Author: \(author)")
+        }
+        if let extraMeta, !extraMeta.isEmpty {
+            meta.append(extraMeta)
+        }
+        return "[\(meta.joined(separator: " | "))]\n\(text)"
+    }
+
     /// Batches multiple passages through CoreML's native batch scheduler (P1-6), falling back per-item if CoreML is unavailable.
     public func embedBatch(_ texts: [String]) -> [[Float]] {
         guard !texts.isEmpty else { return [] }

@@ -35,12 +35,12 @@ public struct MCPAuditLog: Sendable {
               let jsonString = String(data: jsonData, encoding: .utf8) else { return }
 
         let activeCrypto = crypto ?? (try? IndexCryptoStore(databasePath: databasePath, readOnly: true))
-        var lineData: Data
-        if let activeCrypto, let encryptedBlob = try? activeCrypto.encryptText(jsonString, compress: false) {
-            lineData = Data((Self.encryptedLinePrefix + encryptedBlob.base64EncodedString()).utf8)
-        } else {
-            lineData = jsonData
+        // S6: Never fall back to plaintext JSON on disk if encryption key cannot be opened.
+        guard let activeCrypto,
+              let encryptedBlob = try? activeCrypto.encryptText(jsonString, compress: false) else {
+            return
         }
+        var lineData = Data((Self.encryptedLinePrefix + encryptedBlob.base64EncodedString()).utf8)
         lineData.append(0x0A) // '\n'
 
         let fm = FileManager.default

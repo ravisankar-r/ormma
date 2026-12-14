@@ -73,7 +73,7 @@
         <h1>Ask your local files. Get the <em>exact page</em>, or &ldquo;not found.&rdquo;</h1>
         <p class="lead">
           Point Ormma at folders of PDFs, Markdown notes, saved web pages, exported emails, and transcripts.
-          It returns cited passages locally in about a tenth of a second, stays offline, and needs no local LLM download.
+          It returns verified, cited passages locally in under a second, stays offline, and bundles compact on-device models with no separate download.
         </p>
         <div class="cta-row">
           <a class="btn btn-primary" href="#download">Download Free Trial</a>
@@ -142,16 +142,16 @@
           <span>No background network calls</span>
         </div>
         <div class="proof-stat">
-          <strong>~100 ms</strong>
-          <span>Median answer on Intel Mac</span>
+          <strong>~0.8 s</strong>
+          <span>Median cited answer on Intel Mac</span>
         </div>
         <div class="proof-stat">
           <strong>12+ formats</strong>
           <span>PDFs (+ OCR), Markdown, DOCX, HTML, EML, VTT</span>
         </div>
         <div class="proof-stat">
-          <strong>~6 MB download</strong>
-          <span>Native Swift universal DMG (~19 MB installed)</span>
+          <strong>107 MB download</strong>
+          <span>Universal DMG (~138 MB installed, models included)</span>
         </div>
       </div>
     </div>
@@ -249,16 +249,21 @@
               <div class="bento-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
               </div>
-              <h3>Fast out of the box, no model download</h3>
+              <h3>Built-in on-device models, zero setup</h3>
               <p>
-                Works immediately with Apple&rsquo;s built-in on-device ranking, with no gigabyte downloads. Optionally connect local Ollama on <code>127.0.0.1</code> for quote-checked summaries.
+                Ships with compact quantized CoreML retrieval and extractive QA models verified by SHA-256 at load, with no separate multi-gigabyte downloads. Optionally enable Apple Foundation Models (macOS 26 Apple Silicon) or local Ollama on <code>127.0.0.1</code> for quote-checked summaries.
               </p>
             </div>
             <div class="speed-bars" aria-label="Measured local response latency on Intel Core i9 Mac">
               <div class="speed-row">
-                <span class="speed-label">Ormma on-device (median, 100k passages)</span>
+                <span class="speed-label">Ormma search (median, 100k passages)</span>
                 <div class="speed-track"><div class="speed-fill fast"></div></div>
-                <span class="speed-val fast">~110 ms</span>
+                <span class="speed-val fast">~185 ms</span>
+              </div>
+              <div class="speed-row">
+                <span class="speed-label">Ormma cited answer (median, Intel)</span>
+                <div class="speed-track"><div class="speed-fill fast"></div></div>
+                <span class="speed-val fast">~0.8 s</span>
               </div>
               <div class="speed-row">
                 <span class="speed-label">Optional local Ollama</span>
@@ -368,7 +373,7 @@
             </div>
             <div>
               <a class="btn" href="Ormma-1.0.0.dmg">Download Free Trial</a>
-              <div class="download-meta">~6 MB download (~19 MB installed) · macOS 15+ Universal</div>
+              <div class="download-meta">107 MB download (~138 MB installed, models included) · macOS 15+ Universal</div>
             </div>
           </div>
 
@@ -424,7 +429,7 @@
           <details class="faq-item">
             <summary>Why macOS 15 Sequoia or later?</summary>
             <div class="faq-body">
-              Ormma is built in native Swift using macOS 15 SwiftUI inspector APIs and Apple&rsquo;s built-in on-device language and Vision frameworks, keeping the universal download around <strong>6 MB</strong> (~19 MB installed) without Electron or Python.
+              Ormma is built in native Swift using macOS 15 SwiftUI inspector APIs, Vision OCR, and compact quantized CoreML models bundled inside the app (<strong>107 MB</strong> universal DMG, ~138 MB installed) without Electron, Python, or separate multi-gigabyte model downloads.
             </div>
           </details>
           <details class="faq-item">

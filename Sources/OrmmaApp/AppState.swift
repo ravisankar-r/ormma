@@ -3,7 +3,59 @@ import Foundation
 import Observation
 import OrmmaCore
 import OrmmaLLM
+import Security
 import SwiftUI
+import UniformTypeIdentifiers
+
+enum HistoryRetention: String, CaseIterable, Identifiable {
+    case off = "Off"
+    case sevenDays = "7 days"
+    case forever = "Forever"
+
+    var id: String { rawValue }
+}
+
+/// Keychain-backed license storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, S5).
+private enum LicenseKeychainStore {
+    private static let service = "app.ormma.mac.license"
+    private static let account = "perpetual-license-key"
+
+    static func load() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ key: String) {
+        delete()
+        let data = Data(key.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        _ = SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+    }
+}
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case privacy = "Privacy & Index"
@@ -64,7 +116,12 @@ final class OrmmaAppState {
     var answerEngine: AnswerEngine?
     let llmClient: LocalLLMClient
     let databasePathDisplay: String
+    /// Home-abbreviated path (`~/Library/...`) so the developer/user's home username is not exposed in UI chrome (S8).
+    var databasePathAbbreviated: String {
+        (databasePathDisplay as NSString).abbreviatingWithTildeInPath
+    }
     var databaseFatalError: String?
+    var historyRetention: HistoryRetention = .forever
 
     // Window layout state (shared with View menu so menu items always match live state)
     var columnVisibility: NavigationSplitViewVisibility = .all
@@ -150,7 +207,9 @@ final class OrmmaAppState {
         static let llmEnabled = "ormma.llm.enabled"
         static let llmEndpoint = "ormma.llm.endpoint"
         static let llmModel = "ormma.llm.model"
+        static let preferAppleFM = "ormma.llm.preferAppleFM"
         static let licenseKey = "ormma.license.v2.key"
+        static let historyRetention = "ormma.history.retention"
     }
 
     init() {
@@ -169,16 +228,35 @@ final class OrmmaAppState {
             self.database = nil
             self.indexer = nil
             self.answerEngine = nil
-            self.databaseFatalError = "Ormma could not open its local index file at \(defaultPath): \(error.localizedDescription). Check disk space or folder permissions and reopen Ormma."
+            self.databaseFatalError = "Ormma could not open its local index file at \((defaultPath as NSString).abbreviatingWithTildeInPath): \(error.localizedDescription). Check disk space or folder permissions and reopen Ormma."
         }
 
         let defaults = UserDefaults.standard
         let savedEndpoint = defaults.string(forKey: DefaultsKey.llmEndpoint) ?? "http://127.0.0.1:11434"
         let savedModel = defaults.string(forKey: DefaultsKey.llmModel) ?? "qwen2.5:3b"
         let savedEnabled = defaults.bool(forKey: DefaultsKey.llmEnabled)
-        self.llmConfig = LocalLLMConfig(enabled: savedEnabled, endpointURL: savedEndpoint, modelName: savedModel)
+        let savedPreferFM = defaults.object(forKey: DefaultsKey.preferAppleFM) == nil ? true : defaults.bool(forKey: DefaultsKey.preferAppleFM)
+        self.llmConfig = LocalLLMConfig(
+            enabled: savedEnabled,
+            endpointURL: savedEndpoint,
+            modelName: savedModel,
+            preferAppleFoundationModels: savedPreferFM
+        )
+        if let rawRetention = defaults.string(forKey: DefaultsKey.historyRetention),
+           let parsedRetention = HistoryRetention(rawValue: rawRetention) {
+            self.historyRetention = parsedRetention
+        }
 
-        if let savedKey = defaults.string(forKey: DefaultsKey.licenseKey),
+        // S5: Load license from Keychain; transparently migrate & scrub any legacy plaintext UserDefaults entry.
+        var activeLicenseKey = LicenseKeychainStore.load()
+        if activeLicenseKey == nil, let legacyKey = defaults.string(forKey: DefaultsKey.licenseKey) {
+            LicenseKeychainStore.save(legacyKey)
+            defaults.removeObject(forKey: DefaultsKey.licenseKey)
+            activeLicenseKey = legacyKey
+        } else if defaults.string(forKey: DefaultsKey.licenseKey) != nil {
+            defaults.removeObject(forKey: DefaultsKey.licenseKey)
+        }
+        if let savedKey = activeLicenseKey,
            let payload = LicenseManager.verify(licenseKey: savedKey) {
             self.licenseState = .licensed(payload: payload, fingerprint: LicenseManager.fingerprint(for: savedKey))
         }
@@ -205,6 +283,7 @@ final class OrmmaAppState {
 
         // Quarantine any truly crashed `inProgress` files ONCE at startup before any indexing or watching begins (P2-1).
         _ = try? await database.quarantineInterruptedFiles()
+        await applyHistoryRetentionPolicy()
         await refreshLibraryMetadata()
         await refreshFileStatuses()
 
@@ -951,13 +1030,14 @@ final class OrmmaAppState {
                 }
             }
             do {
+                let shouldSaveHistory = self.historyRetention != .off
                 let result = try await answerEngine.ask(
                     question: query,
                     kindFilter: kindFilter,
                     folderIdFilter: folderFilter,
                     documentIdsFilter: docIdsFilter,
                     llmConfig: activeLLMConfig,
-                    saveToHistory: true,
+                    saveToHistory: shouldSaveHistory,
                     onPreliminaryHits: prelimHandler,
                     onPartialStream: streamHandler
                 )
@@ -976,7 +1056,10 @@ final class OrmmaAppState {
                     self.selectedCitation = nil
                     self.passageContext = nil
                 }
-                await self.refreshHistoryOnly()
+                if shouldSaveHistory {
+                    await self.applyHistoryRetentionPolicy()
+                    await self.refreshHistoryOnly()
+                }
             } catch is CancellationError {
                 if self.activeSearchId == searchId {
                     self.showBanner(.info, "Stopped search.")
@@ -1044,6 +1127,166 @@ final class OrmmaAppState {
         } else {
             isInspectorVisible = false
         }
+    }
+
+    /// Atomically clears active sidebar/document filters and re-runs `question` without resetting to Home (§6.1).
+    func clearFiltersAndRetry(question: String) async {
+        selectedFolderId = nil
+        selectedKind = nil
+        focusedDocuments = []
+        threadHistory = []
+        await ask(question)
+    }
+
+    func setHistoryRetention(_ mode: HistoryRetention) async {
+        historyRetention = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: DefaultsKey.historyRetention)
+        await applyHistoryRetentionPolicy()
+        await refreshHistoryOnly()
+    }
+
+    func applyHistoryRetentionPolicy() async {
+        guard let database else { return }
+        switch historyRetention {
+        case .off:
+            try? await database.clearHistory()
+            history = []
+        case .sevenDays:
+            let cutoff = Date().addingTimeInterval(-7 * 86_400)
+            try? await database.pruneHistory(olderThan: cutoff)
+        case .forever:
+            break
+        }
+    }
+
+    func deleteCurrentAnswerFromHistory() async {
+        guard let ans = currentAnswer else { return }
+        if let database {
+            try? await database.deleteHistoryEntry(id: ans.id)
+        }
+        history.removeAll { $0.id == ans.id }
+        startNewQuestion(resetScope: false)
+        showBanner(.info, "Deleted question from history")
+    }
+
+    /// Summary of unreadable files (password-protected, skipped, quarantined, failed) for Not Found coverage (§7.2).
+    var unreadableCoverageSummary: String? {
+        let encrypted = fileStatuses.filter { $0.status == .skippedEncrypted }.count
+        let quarantined = fileStatuses.filter { $0.status == .quarantined }.count
+        let otherSkipped = fileStatuses.filter {
+            $0.status != .indexed && $0.status != .truncated && $0.status != .inProgress
+                && $0.status != .skippedEncrypted && $0.status != .quarantined
+        }.count
+        let total = encrypted + quarantined + otherSkipped
+        guard total > 0 else { return nil }
+        var parts: [String] = []
+        if encrypted > 0 { parts.append("\(encrypted) password-protected") }
+        if quarantined > 0 { parts.append("\(quarantined) quarantined") }
+        if otherSkipped > 0 { parts.append("\(otherSkipped) skipped") }
+        return "\(total) unreadable (\(parts.joined(separator: ", ")))"
+    }
+
+    /// Daily MCP access summary for the Trust Console (§7.2).
+    var mcpTodaySummary: String {
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        let today = mcpAuditEntries.filter { $0.timestamp >= startOfToday }
+        let reqCount = today.count
+        let passagesShared = today.reduce(0) { $0 + $1.filesTouched.count }
+        return "\(reqCount) \(reqCount == 1 ? "request" : "requests") today · \(passagesShared) \(passagesShared == 1 ? "passage" : "passages") shared"
+    }
+
+    /// One-click emergency revoke of all MCP folder sharing (§7.2).
+    func revokeAllMCPSharing() async {
+        guard let database else { return }
+        for folder in folders where folder.mcpShared {
+            try? await database.setFolderMCPShared(id: folder.id, shared: false)
+        }
+        await refreshLibraryMetadata()
+        showBanner(.info, "Revoked AI assistant access to all folders")
+    }
+
+    /// Exports a structured Evidence Bundle (Markdown or PDF) with verified quotes, paths, locators, and model digest (§7.2).
+    func exportEvidenceBundle(asPDF: Bool) {
+        guard let answer = currentAnswer else { return }
+        let panel = NSSavePanel()
+        panel.title = asPDF ? "Export Evidence Bundle (PDF)" : "Export Evidence Bundle (Markdown)"
+        panel.allowedContentTypes = asPDF ? [.pdf] : [.plainText]
+        let slug = answer.question
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let baseName = slug.isEmpty ? "ormma-evidence" : "ormma-\(String(slug.prefix(40)))"
+        panel.nameFieldStringValue = asPDF ? "\(baseName).pdf" : "\(baseName).md"
+
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        let iso = ISO8601DateFormatter().string(from: Date())
+        let modelIntegrity = CoreMLModelLocator.verifyAllBundledModels()
+        var mdLines: [String] = [
+            "# Ormma Verified Evidence Bundle",
+            "",
+            "- **Question:** \(answer.question)",
+            "- **Exported:** \(iso)",
+            "- **Engine:** \(answer.engine.displayName)",
+            "- **Model Bundle Digest:** `\(modelIntegrity.digestShort)` (verified: \(modelIntegrity.verified ? "yes" : "no"))",
+            "- **Scope Searched:** \(answer.searchedDocumentCount) files (\(answer.searchedChunkCount) passages) in \(answer.elapsedMilliseconds) ms",
+            "",
+            "## Answer",
+            "",
+            answer.answerText,
+            "",
+            "## Cited Passages (Verbatim Quotes)",
+            ""
+        ]
+        for c in answer.citations {
+            let shortPath = (c.chunk.documentPath as NSString).abbreviatingWithTildeInPath
+            mdLines.append("### [\(c.index)] \(c.chunk.documentTitle)")
+            mdLines.append("- **Locator:** \(c.chunk.locator)")
+            mdLines.append("- **Kind:** \(c.chunk.documentKind.singularName)")
+            mdLines.append("- **Path:** `\(shortPath)`")
+            mdLines.append("")
+            mdLines.append("> \(c.quote)")
+            mdLines.append("")
+        }
+        let markdown = mdLines.joined(separator: "\n")
+
+        do {
+            if asPDF {
+                let attr = NSAttributedString(
+                    string: markdown,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 11),
+                        .foregroundColor: NSColor.labelColor
+                    ]
+                )
+                let printWidth: CGFloat = 540
+                let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: printWidth, height: 700))
+                textView.textStorage?.setAttributedString(attr)
+                textView.sizeToFit()
+                let pdfData = textView.dataWithPDF(inside: textView.bounds)
+                try pdfData.write(to: destURL)
+            } else {
+                try markdown.write(to: destURL, atomically: true, encoding: .utf8)
+            }
+            showBanner(.success, "Exported evidence to \(destURL.lastPathComponent)")
+        } catch {
+            showBanner(.error, "Could not export evidence: \(error.localizedDescription)")
+        }
+    }
+
+    var privacyVerificationCommands: String {
+        let appPath = Bundle.main.bundleURL.path.hasSuffix(".app")
+            ? Bundle.main.bundleURL.path
+            : "/Applications/Ormma.app"
+        return """
+        # Inspect entitlements on all Ormma binaries
+        codesign -d --entitlements - "\(appPath)"
+        codesign -d --entitlements - "\(appPath)/Contents/MacOS/ormma-mcp"
+        codesign -d --entitlements - "\(appPath)/Contents/XPCServices/OrmmaParser.xpc"
+
+        # Confirm zero CFNetwork linkage in parser XPC and MCP server
+        otool -L "\(appPath)/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser" | grep -i CFNetwork || echo "OK: no CFNetwork"
+        otool -L "\(appPath)/Contents/MacOS/ormma-mcp" | grep -i CFNetwork || echo "OK: no CFNetwork"
+        """
     }
 
     func deleteHistory(_ entry: HistoryEntry) async {
@@ -1144,6 +1387,7 @@ final class OrmmaAppState {
         defaults.set(llmConfig.enabled, forKey: DefaultsKey.llmEnabled)
         defaults.set(llmConfig.endpointURL, forKey: DefaultsKey.llmEndpoint)
         defaults.set(llmConfig.modelName, forKey: DefaultsKey.llmModel)
+        defaults.set(llmConfig.preferAppleFoundationModels, forKey: DefaultsKey.preferAppleFM)
     }
 
     var selectedModelInfo: LocalModelInfo? {
@@ -1408,12 +1652,13 @@ final class OrmmaAppState {
             licenseMessage = "License signature could not be verified. Paste the complete signed license key or open your .ormmalicense file."
             return
         }
-        UserDefaults.standard.set(key, forKey: DefaultsKey.licenseKey)
+        LicenseKeychainStore.save(key)
+        UserDefaults.standard.removeObject(forKey: DefaultsKey.licenseKey)
         licenseState = .licensed(payload: payload, fingerprint: LicenseManager.fingerprint(for: key))
         licenseKeyInput = ""
         licenseMessageIsError = false
-        licenseMessage = "Verified offline for \(payload.name) (\(payload.edition))."
-        showBanner(.success, "Ormma licensed to \(payload.name)")
+        licenseMessage = "Verified offline for \(payload.displayNameOrFallback) (\(payload.edition))."
+        showBanner(.success, "Ormma licensed to \(payload.displayNameOrFallback)")
     }
 
     func activateLicenseFromFile(url: URL) {
@@ -1438,6 +1683,7 @@ final class OrmmaAppState {
     }
 
     func clearLicense() {
+        LicenseKeychainStore.delete()
         UserDefaults.standard.removeObject(forKey: DefaultsKey.licenseKey)
         licenseState = .trial(documentLimit: LicenseManager.trialDocumentLimit)
         licenseMessage = nil
@@ -1512,11 +1758,14 @@ final class OrmmaAppState {
             try? fm.removeItem(atPath: path)
         }
 
+        LicenseKeychainStore.delete()
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: DefaultsKey.llmEnabled)
         defaults.removeObject(forKey: DefaultsKey.llmEndpoint)
         defaults.removeObject(forKey: DefaultsKey.llmModel)
+        defaults.removeObject(forKey: DefaultsKey.preferAppleFM)
         defaults.removeObject(forKey: DefaultsKey.licenseKey)
+        defaults.removeObject(forKey: DefaultsKey.historyRetention)
 
         // Reset in-memory state and re-initialize a clean encrypted index
         folders = []

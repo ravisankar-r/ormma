@@ -13,23 +13,38 @@ XPC_MACOS="$XPC_CONTENTS/MacOS"
 ENTITLEMENTS_DIR="$ROOT_DIR/scripts/entitlements"
 
 VERSION="${ORMMA_VERSION:-1.0.0}"
-BUILD_NUMBER="${ORMMA_BUILD_NUMBER:-2}"
+BUILD_NUMBER="${ORMMA_BUILD_NUMBER:-3}"
 UNIVERSAL=true
 CREATE_DMG=false
+PRODUCTION=false
 
 for arg in "$@"; do
     case "$arg" in
         --universal) UNIVERSAL=true ;;
         --host-only) UNIVERSAL=false ;;
         --dmg) CREATE_DMG=true ;;
+        --production) PRODUCTION=true ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 
-SWIFT_EXTRA_FLAGS=()
+# S3: Production / Developer ID builds MUST provide real Ed25519 keys — never fall back to dev keys.
+if [[ "$PRODUCTION" == true || -n "${DEVELOPER_ID:-}" ]]; then
+    if [[ -z "${ORMMA_LICENSE_PUBLIC_KEY:-}" || -z "${ORMMA_UPDATE_PUBLIC_KEY:-}" ]]; then
+        echo "ERROR: Production / signed builds require ORMMA_LICENSE_PUBLIC_KEY and ORMMA_UPDATE_PUBLIC_KEY." >&2
+        exit 1
+    fi
+fi
+
+# S1: Strip developer workspace & username paths from shipped binaries via -file-prefix-map.
+SWIFT_EXTRA_FLAGS=(
+    -Xswiftc -file-prefix-map -Xswiftc "$ROOT_DIR=/ormma"
+    -Xcc "-fdebug-prefix-map=$ROOT_DIR=/ormma"
+    -Xcc "-ffile-prefix-map=$ROOT_DIR=/ormma"
+)
 if [[ -n "${ORMMA_SWIFT_FLAGS:-}" ]]; then
     # shellcheck disable=SC2206
-    SWIFT_EXTRA_FLAGS=(${ORMMA_SWIFT_FLAGS})
+    SWIFT_EXTRA_FLAGS+=(${ORMMA_SWIFT_FLAGS})
 fi
 
 cd "$ROOT_DIR"
@@ -79,16 +94,15 @@ else
     rm -rf "$ICONSET_DIR"
 fi
 
-if [[ -d "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" && -d "$ROOT_DIR/Models/OrmmaCrossEncoder.mlmodelc" ]]; then
-    echo "==> Bundling on-device CoreML neural models into Resources/Models/..."
+if [[ -d "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" && -d "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" ]]; then
+    echo "==> Bundling compact int8 CoreML neural models into Resources/Models/..."
     rm -rf "$RESOURCES_DIR/Models"
     mkdir -p "$RESOURCES_DIR/Models"
     ditto "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" "$RESOURCES_DIR/Models/OrmmaBiEncoder.mlmodelc"
-    ditto "$ROOT_DIR/Models/OrmmaCrossEncoder.mlmodelc" "$RESOURCES_DIR/Models/OrmmaCrossEncoder.mlmodelc"
+    ditto "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" "$RESOURCES_DIR/Models/OrmmaQAReader.mlmodelc"
     [[ -f "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" "$RESOURCES_DIR/Models/OrmmaBiEncoder.emb4"
-    [[ -f "$ROOT_DIR/Models/OrmmaCrossEncoder.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaCrossEncoder.emb4" "$RESOURCES_DIR/Models/OrmmaCrossEncoder.emb4"
-    [[ -f "$ROOT_DIR/Models/spm_vocab.tsv" ]] && cp "$ROOT_DIR/Models/spm_vocab.tsv" "$RESOURCES_DIR/Models/spm_vocab.tsv"
-    [[ -f "$ROOT_DIR/Models/vocab.txt" ]] && cp "$ROOT_DIR/Models/vocab.txt" "$RESOURCES_DIR/Models/vocab.txt"
+    [[ -f "$ROOT_DIR/Models/spm_vocab.bin" ]] && cp "$ROOT_DIR/Models/spm_vocab.bin" "$RESOURCES_DIR/Models/spm_vocab.bin"
+    [[ -f "$ROOT_DIR/Models/qa_vocab.txt" ]] && cp "$ROOT_DIR/Models/qa_vocab.txt" "$RESOURCES_DIR/Models/qa_vocab.txt"
     [[ -f "$ROOT_DIR/Models/manifest.json" ]] && cp "$ROOT_DIR/Models/manifest.json" "$RESOURCES_DIR/Models/manifest.json"
 fi
 
@@ -180,9 +194,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
         <true/>
     </dict>
     <key>OrmmaLicensePublicKey</key>
-    <string>${ORMMA_LICENSE_PUBLIC_KEY:-4+UJJFIGPzkVouE7Tsr0lhVR9Seoyz51981Eeip4/BQ=}</string>
+    <string>${ORMMA_LICENSE_PUBLIC_KEY:-DEV_PLACEHOLDER_UNSET}</string>
     <key>OrmmaUpdatePublicKey</key>
-    <string>${ORMMA_UPDATE_PUBLIC_KEY:-a5nQ2H4lB2hJ9hK9V9nE2H4vK6jF0qR7bT8wM5xP3zA=}</string>
+    <string>${ORMMA_UPDATE_PUBLIC_KEY:-DEV_PLACEHOLDER_UNSET}</string>
 </dict>
 </plist>
 PLIST
@@ -208,6 +222,10 @@ codesign --verify --strict --verbose=2 "$MACOS_DIR/ormma-mcp"
 codesign --verify --strict --verbose=2 "$APP_DIR"
 if otool -L "$XPC_MACOS/OrmmaParser" | grep -q "CFNetwork"; then
     echo "ERROR: OrmmaParser.xpc unexpectedly links CFNetwork!" >&2
+    exit 1
+fi
+if otool -L "$MACOS_DIR/ormma-mcp" | grep -q "CFNetwork"; then
+    echo "ERROR: ormma-mcp unexpectedly links CFNetwork!" >&2
     exit 1
 fi
 

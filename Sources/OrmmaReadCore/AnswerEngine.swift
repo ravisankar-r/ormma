@@ -367,7 +367,118 @@ public enum QuestionAnalyzer {
             }
         }
 
+        // Pattern 4 (P5): Change / delta / difference between two periods or entities
+        // e.g. "By how much did <X> increase between <A> and <B>?", "What is the change in <X> from <A> to <B>?"
+        let deltaPatterns = [
+            #"^(?:by\s+how\s+much\s+(?:did|has|does|was)|how\s+much\s+(?:did|has|does))\s+(.+?)\s+(?:increase|decrease|change|rise|drop|grow|fall|go\s+up|go\s+down)\s+(?:between|from)\s+(.+?)\s+(?:and|to)\s+(.+)$"#,
+            #"^what\s+(?:is|was)\s+the\s+(?:difference|change|increase|decrease)\s+in\s+(.+?)\s+(?:between|from)\s+(.+?)\s+(?:and|to)\s+(.+)$"#
+        ]
+        for pat in deltaPatterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+               let rSubj = Range(match.range(at: 1), in: noTrailingQ),
+               let rA = Range(match.range(at: 2), in: noTrailingQ),
+               let rB = Range(match.range(at: 3), in: noTrailingQ) {
+                let subj = String(noTrailingQ[rSubj]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let sideA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let sideB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if TextTokenizer.contentTokens(from: subj).count >= 1,
+                   TextTokenizer.contentTokens(from: sideA).count >= 1,
+                   TextTokenizer.contentTokens(from: sideB).count >= 1 {
+                    return ["What was \(subj) in \(sideA)?", "What was \(subj) in \(sideB)?"]
+                }
+            }
+        }
+
+        // Pattern 5: "Compare <clauseA> and <clauseB> [shared prepositional suffix]"
+        let compareTwoClausesPattern = #"^compare\s+(the\s+.+?)\s+and\s+(the\s+.+)$"#
+        if let regex = try? NSRegularExpression(pattern: compareTwoClausesPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let r1 = Range(match.range(at: 1), in: noTrailingQ),
+           let r2 = Range(match.range(at: 2), in: noTrailingQ) {
+            var partA = String(noTrailingQ[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let partB = String(noTrailingQ[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let prepPattern = #"\s+((?:for|of|in|on|from|under|regarding|to)\s+(?:the\s+)?[A-Za-z0-9][A-Za-z0-9\s\-'/&]+)$"#
+            if partA.range(of: #"\b(?:for|of|in|on|from|under)\b"#, options: [.regularExpression, .caseInsensitive]) == nil,
+               let prepRegex = try? NSRegularExpression(pattern: prepPattern, options: [.caseInsensitive]),
+               let pm = prepRegex.firstMatch(in: partB, range: NSRange(partB.startIndex..<partB.endIndex, in: partB)),
+               let pr = Range(pm.range(at: 1), in: partB) {
+                let sharedSuffix = String(partB[pr]).trimmingCharacters(in: .whitespacesAndNewlines)
+                partA = "\(partA) \(sharedSuffix)"
+            }
+            let q1 = "What is \(partA)?"
+            let q2 = "What is \(partB)?"
+            if TextTokenizer.contentTokens(from: q1).count >= 2 && TextTokenizer.contentTokens(from: q2).count >= 2 {
+                return [q1, q2]
+            }
+        }
+
+        // Pattern 6: Comparative binary choice "Which <predicate>, <Option A> or <Option B>?"
+        let whichChoicePattern = #"^which\s+(.+?)\s*,\s*([^,?]+?)\s+or\s+([^,?]+)$"#
+        if let regex = try? NSRegularExpression(pattern: whichChoicePattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let rPred = Range(match.range(at: 1), in: noTrailingQ),
+           let rA = Range(match.range(at: 2), in: noTrailingQ),
+           let rB = Range(match.range(at: 3), in: noTrailingQ) {
+            let pred = String(noTrailingQ[rPred]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let optA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let optB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if TextTokenizer.contentTokens(from: optA).count >= 1 && TextTokenizer.contentTokens(from: optB).count >= 1 {
+                // Extract the core asked attribute from the predicate (e.g. "roof contractor offers the longer warranty" -> "warranty")
+                let predTokens = TextTokenizer.contentTokens(from: pred).filter {
+                    !["longer", "shorter", "higher", "lower", "bigger", "smaller", "cheaper", "faster", "more", "less", "better", "worse", "offers", "has", "gives", "provides", "charges"].contains($0.lowercased())
+                }
+                let attrTail = predTokens.last ?? pred
+                return ["What is the \(attrTail) for \(optA)?", "What is the \(attrTail) for \(optB)?"]
+            }
+        }
+
+        // Pattern 7: Dual-entity predicate question ("When do A's and B's <X> ...?" or "What are the <X> of A and B?")
+        let dualPossessivePattern = #"^((?:when|what|where|how\s+much|how\s+long)\s+(?:do|does|did|are|were|is|was)\s+)([A-Z][A-Za-z0-9\-]+(?:'s|’s)?)\s+and\s+([A-Z][A-Za-z0-9\-]+(?:'s|’s)?)\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: dualPossessivePattern),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let rLead = Range(match.range(at: 1), in: noTrailingQ),
+           let rA = Range(match.range(at: 2), in: noTrailingQ),
+           let rB = Range(match.range(at: 3), in: noTrailingQ),
+           let rTail = Range(match.range(at: 4), in: noTrailingQ) {
+            let lead = String(noTrailingQ[rLead]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let entA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let entB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(noTrailingQ[rTail]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return ["\(lead) \(entA) \(tail)?", "\(lead) \(entB) \(tail)?"]
+        }
+
+        let dualOfEntitiesPattern = #"^((?:what|when|where)\s+(?:are|were|is|was)\s+the\s+.+?\s+(?:of|for|on|in))\s+(?:the\s+)?(.+?)\s+and\s+(?:the\s+)?(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: dualOfEntitiesPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let rPrefix = Range(match.range(at: 1), in: noTrailingQ),
+           let rA = Range(match.range(at: 2), in: noTrailingQ),
+           let rB = Range(match.range(at: 3), in: noTrailingQ) {
+            let rawPrefix = String(noTrailingQ[rPrefix]).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Singularize "What are the <X>s of" -> "What is the <X> of" for sharper single-entity QA extraction
+            let singularPrefix = rawPrefix
+                .replacingOccurrences(of: #"^what\s+are\s+"#, with: "What is ", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"^what\s+were\s+"#, with: "What was ", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\bnumbers\b"#, with: "number", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\bdates\b"#, with: "date", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\bfees\b"#, with: "fee", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\bprices\b"#, with: "price", options: [.regularExpression, .caseInsensitive])
+            let entA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let entB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if TextTokenizer.contentTokens(from: entA).count >= 1 && TextTokenizer.contentTokens(from: entB).count >= 1 {
+                return ["\(singularPrefix) \(entA)?", "\(singularPrefix) \(entB)?"]
+            }
+        }
+
         return nil
+    }
+
+    public static func isArithmeticDifferenceQuery(_ question: String) -> Bool {
+        let low = question.lowercased()
+        return low.range(
+            of: #"\b(by\s+how\s+much|how\s+much\s+(?:more|less|higher|lower|did.+?(?:increase|decrease|change|rise|drop))|difference\s+(?:in|between)|change\s+(?:in|from|between))\b"#,
+            options: .regularExpression
+        ) != nil
     }
 
     private static func detectExpectedShape(_ qLower: String) -> ExpectedAnswerShape {
@@ -388,7 +499,7 @@ public enum QuestionAnalyzer {
 
         // 2. Explicit monetary price / cost / payment questions require a real currency or price expression.
         //    Only treat "quote/quotes" as monetary when paired with cost/price/estimate/compare/how much,
-        //    NOT when asking for a spoken/literary quote ("What quote did Marcus share?").
+        //    NOT when asking for a spoken/literary quote ("What quote did the author share?").
         let isDirectMonetary = qLower.range(
             of: #"\b(cost|costs|price|pay|paid|fee|fees|invoice|budget|owe|salary|rent|bill|fare|deposit|estimate|kostet|kosten|preis|coûte|coute|prix|tarif)\b"#,
             options: .regularExpression
@@ -535,6 +646,124 @@ public struct AnswerEngine: Sendable {
         }
 
         let analyzed = QuestionAnalyzer.analyze(cleanedQuestion)
+
+        // P1(a/b): Generator-first path — when Apple Foundation Models (macOS 26 Apple Silicon) or
+        // a verified loopback Ollama model (>=3B) is enabled, pass top retrieved passages DIRECTLY
+        // to the generator BEFORE any extractive veto stack, then mechanically verify every claim
+        // (verbatim quote substring + localized fact support + post-claim item scope check).
+        let canUseAppleFM: Bool = {
+            guard llmConfig.preferAppleFoundationModels,
+                  let fmGen = generator as? any OnDeviceFoundationModelGenerator else { return false }
+            return fmGen.isAppleFoundationModelAvailable
+        }()
+        let canUseOllama: Bool = {
+            guard generator != nil,
+                  llmConfig.enabled,
+                  llmConfig.validatedLoopbackURL != nil,
+                  !LocalModelInfo.looksLikeRemoteCloudModel(name: llmConfig.modelName, remoteHost: nil, remoteModel: nil) else {
+                return false
+            }
+            return true
+        }()
+
+        if (canUseAppleFM || canUseOllama) && !hits.isEmpty {
+            let quotedFiltered: [SearchHit] = analyzed.quotedPhrases.isEmpty ? hits : hits.filter { h in
+                let hay = IndexCryptoStore.foldToken("\(h.chunk.documentTitle) \(h.chunk.heading ?? "") \(h.chunk.text)")
+                return analyzed.quotedPhrases.allSatisfy { hay.contains(IndexCryptoStore.foldToken($0)) }
+            }
+            let genPool = selectDiverseHits(from: quotedFiltered, maxTotal: 4, maxPerDocument: 2)
+            if !genPool.isEmpty {
+                let genCitations: [Citation] = genPool.enumerated().map { idx, hit in
+                    Citation(
+                        index: idx + 1,
+                        chunk: hit.chunk,
+                        quote: extractBestQuote(from: hit.chunk.text, analyzed: analyzed),
+                        score: hit.combinedScore
+                    )
+                }
+                try Task.checkCancellation()
+
+                let rawGenOutput: String?
+                let usedEngine: AnswerEngineKind
+                if canUseAppleFM, let fmGen = generator as? any OnDeviceFoundationModelGenerator {
+                    rawGenOutput = try? await fmGen.synthesizeWithAppleFoundationModels(
+                        question: cleanedQuestion,
+                        citations: genCitations,
+                        onPartialText: onPartialStream
+                    )
+                    usedEngine = .appleFoundationModels
+                } else if let generator {
+                    rawGenOutput = try? await generator.synthesizeGroundedAnswer(
+                        question: cleanedQuestion,
+                        citations: genCitations,
+                        config: llmConfig,
+                        onPartialText: onPartialStream
+                    )
+                    usedEngine = .localLLM(model: llmConfig.modelName)
+                } else {
+                    rawGenOutput = nil
+                    usedEngine = .extractive
+                }
+
+                if let llmOutput = rawGenOutput {
+                    let normalizedUpper = llmOutput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    if normalizedUpper == "NOT_FOUND" || normalizedUpper.hasPrefix("NOT_FOUND") {
+                        let abstained = AnswerResult(
+                            question: cleanedQuestion,
+                            status: .notFound,
+                            answerText: "I couldn't find anything in your indexed files that directly answers that question.",
+                            segments: [],
+                            citations: [],
+                            weakMatches: selectDiverseHits(from: hits, maxTotal: 3, maxPerDocument: 1),
+                            searchedDocumentCount: scopedStats.documentCount,
+                            searchedChunkCount: scopedStats.chunkCount,
+                            elapsedMilliseconds: elapsedMs(),
+                            engine: usedEngine
+                        )
+                        if saveToHistory { try? await database.saveHistory(abstained) }
+                        return abstained
+                    }
+
+                    switch Self.evaluateLLMAnswer(llmOutput, question: cleanedQuestion, citations: genCitations, scopeChecker: { chunk, quote in
+                        self.verifyQuoteWithinItemScope(chunk: chunk, quote: quote, analyzed: analyzed)
+                    }) {
+                    case .verified(let text, let segments, let usedCitations):
+                        let result = AnswerResult(
+                            question: cleanedQuestion,
+                            status: .answered,
+                            answerText: text,
+                            segments: segments,
+                            citations: usedCitations,
+                            searchedDocumentCount: scopedStats.documentCount,
+                            searchedChunkCount: scopedStats.chunkCount,
+                            elapsedMilliseconds: elapsedMs(),
+                            engine: usedEngine
+                        )
+                        if saveToHistory { try? await database.saveHistory(result) }
+                        return result
+                    case .abstained:
+                        let abstained = AnswerResult(
+                            question: cleanedQuestion,
+                            status: .notFound,
+                            answerText: "I couldn't find anything in your indexed files that directly answers that question.",
+                            segments: [],
+                            citations: [],
+                            weakMatches: selectDiverseHits(from: hits, maxTotal: 3, maxPerDocument: 1),
+                            searchedDocumentCount: scopedStats.documentCount,
+                            searchedChunkCount: scopedStats.chunkCount,
+                            elapsedMilliseconds: elapsedMs(),
+                            engine: usedEngine
+                        )
+                        if saveToHistory { try? await database.saveHistory(abstained) }
+                        return abstained
+                    case .invalid:
+                        // Unparseable or failed mechanical quote/scope verification -> fall back to extractive QA reader.
+                        break
+                    }
+                }
+            }
+        }
+
         let adjacentByChunkId = (try? await database.fetchAdjacentChunkTexts(for: Array(hits.prefix(12)).map(\.chunk))) ?? [:]
         var grounding = selectGroundedOutcomes(
             hits: hits,
@@ -543,15 +772,19 @@ public struct AnswerEngine: Sendable {
             adjacentByChunkId: adjacentByChunkId
         )
 
-        // P2-12: Dual-clause & comparative query decomposition fallback:
-        // When a multi-part question ("What are the X and the Y?", "Compare A vs B") couldn't gather
-        // verified evidence for both clauses in one pass, decompose into 2 focused sub-queries and merge
-        // ONLY when BOTH sub-queries independently verify grounded passages (preventing half-unanswerable leaks).
-        if grounding.directCandidates.count < 2,
+        // P5: Dual-clause, comparative & delta query decomposition:
+        // When a multi-part question couldn't gather verified evidence for both parts in one pass
+        // (or matched only 1 chunk for a 2-entity question), decompose into 2 focused sub-queries
+        // and merge ONLY when BOTH sub-queries independently verify.
+        var decomposedSubQuotes: (String, String)?
+        var dualDecomposedCombinedAnswer: [(quote: String, hit: SearchHit)] = []
+        if (grounding.directCandidates.count < 2 || analyzed.isMultiSubject || QuestionAnalyzer.isArithmeticDifferenceQuery(cleanedQuestion)),
            let subQueries = QuestionAnalyzer.decomposeDualQuery(cleanedQuestion),
            subQueries.count == 2 {
-            var mergedDirect: [(hit: SearchHit, scopedText: String)] = []
+            var mergedDirect: [GroundedCandidate] = []
             var indexByChunkId: [Int64: Int] = [:]
+            var subQuotes: [String] = []
+            var subPairs: [(quote: String, hit: SearchHit)] = []
             var bothGrounded = true
 
             for subQ in subQueries {
@@ -563,25 +796,36 @@ public struct AnswerEngine: Sendable {
                     folderIdFilter: folderIdFilter,
                     allowedFolderIds: allowedFolderIds,
                     documentIdsFilter: documentIdsFilter,
-                    limit: 10
+                    limit: 8
                 )
                 let subHits = subRawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
-                let subAdj = (try? await database.fetchAdjacentChunkTexts(for: Array(subHits.prefix(8)).map(\.chunk))) ?? [:]
                 let subGrounding = selectGroundedOutcomes(
                     hits: subHits,
                     analyzed: subAnalyzed,
                     corpusDocumentCount: scopedStats.documentCount,
-                    adjacentByChunkId: subAdj
+                    adjacentByChunkId: [:]
                 )
                 if let bestSub = subGrounding.directCandidates.first {
+                    let subQText = bestSub.preferredQuote ?? extractBestQuote(from: bestSub.scopedText, analyzed: subAnalyzed)
+                    subQuotes.append(subQText)
+                    subPairs.append((subQText, bestSub.hit))
                     if let existingIdx = indexByChunkId[bestSub.hit.chunk.id] {
                         let existing = mergedDirect[existingIdx]
-                        if !existing.scopedText.contains(bestSub.scopedText) {
-                            mergedDirect[existingIdx] = (
-                                hit: existing.hit,
-                                scopedText: existing.scopedText + "\n\n" + bestSub.scopedText
-                            )
+                        let combinedQuote: String?
+                        if let eq = existing.preferredQuote, eq != subQText {
+                            combinedQuote = "\(eq) · \(subQText)"
+                        } else {
+                            combinedQuote = existing.preferredQuote ?? subQText
                         }
+                        mergedDirect[existingIdx] = GroundedCandidate(
+                            hit: existing.hit,
+                            scopedText: existing.scopedText.contains(bestSub.scopedText)
+                                ? existing.scopedText
+                                : (existing.scopedText + "\n\n" + bestSub.scopedText),
+                            preferredQuote: combinedQuote,
+                            extractedSpan: existing.extractedSpan,
+                            confidenceMargin: max(existing.confidenceMargin, bestSub.confidenceMargin)
+                        )
                     } else {
                         indexByChunkId[bestSub.hit.chunk.id] = mergedDirect.count
                         mergedDirect.append(bestSub)
@@ -594,9 +838,20 @@ public struct AnswerEngine: Sendable {
 
             if bothGrounded && !mergedDirect.isEmpty {
                 grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
+                if subQuotes.count == 2 {
+                    decomposedSubQuotes = (subQuotes[0], subQuotes[1])
+                    dualDecomposedCombinedAnswer = subPairs
+                }
             }
         }
-        let groundedCandidates = grounding.directCandidates
+        _ = dualDecomposedCombinedAnswer
+
+        // P7: Recency / conflict ordering — when two grounded candidates from different documents
+        // carry distinct dates and conflicting values for a single-subject question, prefer the newest first
+        // and surface both dated sources clearly.
+        let orderedCandidates = applyRecencyConflictOrdering(grounding.directCandidates, analyzed: analyzed)
+        let groundedCandidates = orderedCandidates.candidates
+        let detectedConflictNote = orderedCandidates.conflictNote
 
         if groundedCandidates.isEmpty {
             if !grounding.relevantPassages.isEmpty {
@@ -627,13 +882,15 @@ public struct AnswerEngine: Sendable {
                 return relevantResult
             }
 
+            // P2: Always preserve up to 3 diverse retrieved hits in `weakMatches` so neither UI nor MCP
+            // ever throws away found evidence on a refusal.
             let notFoundResult = AnswerResult(
                 question: cleanedQuestion,
                 status: .notFound,
                 answerText: "I couldn't find anything in your indexed files that supports an answer to that question.",
                 segments: [],
                 citations: [],
-                weakMatches: Array(hits.prefix(3)),
+                weakMatches: selectDiverseHits(from: hits, maxTotal: 3, maxPerDocument: 1),
                 searchedDocumentCount: scopedStats.documentCount,
                 searchedChunkCount: scopedStats.chunkCount,
                 elapsedMilliseconds: elapsedMs(),
@@ -647,13 +904,20 @@ public struct AnswerEngine: Sendable {
 
         // Select up to 3 diverse, non-duplicate passages.
         // Allow up to 2 chunks from the same document on multi-subject questions (e.g. two PDF pages or Markdown sections).
-        let maxCitations = analyzed.isMultiSubject ? 3 : 2
+        let maxCitations = (analyzed.isMultiSubject || detectedConflictNote != nil) ? 3 : 2
         let maxPerDoc = analyzed.isMultiSubject ? 2 : 1
-        let scopedByChunkId = Dictionary(uniqueKeysWithValues: groundedCandidates.map { ($0.hit.chunk.id, $0.scopedText) })
+        var scopedByChunkId: [Int64: String] = [:]
+        var preferredQuoteByChunkId: [Int64: String] = [:]
+        for c in groundedCandidates {
+            if scopedByChunkId[c.hit.chunk.id] == nil { scopedByChunkId[c.hit.chunk.id] = c.scopedText }
+            if let pq = c.preferredQuote, preferredQuoteByChunkId[c.hit.chunk.id] == nil {
+                preferredQuoteByChunkId[c.hit.chunk.id] = pq
+            }
+        }
         let selectedHits = selectDiverseHits(from: groundedCandidates.map(\.hit), maxTotal: maxCitations, maxPerDocument: maxPerDoc)
         let citations: [Citation] = selectedHits.enumerated().map { idx, hit in
             let scope = scopedByChunkId[hit.chunk.id] ?? hit.chunk.text
-            let quote = extractBestQuote(from: scope, analyzed: analyzed)
+            let quote = preferredQuoteByChunkId[hit.chunk.id] ?? extractBestQuote(from: scope, analyzed: analyzed)
             return Citation(
                 index: idx + 1,
                 chunk: hit.chunk,
@@ -662,85 +926,34 @@ public struct AnswerEngine: Sendable {
             )
         }
 
-        // Optional local LLM synthesis (strictly loopback + strict quote-bound claim verification).
-        if let generator,
-           llmConfig.enabled,
-           llmConfig.validatedLoopbackURL != nil,
-           !LocalModelInfo.looksLikeRemoteCloudModel(name: llmConfig.modelName, remoteHost: nil, remoteModel: nil) {
-            try Task.checkCancellation()
-            if let llmOutput = try? await generator.synthesizeGroundedAnswer(
-                question: cleanedQuestion,
-                citations: citations,
-                config: llmConfig,
-                onPartialText: onPartialStream
-            ) {
-                let normalizedUpper = llmOutput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-                if normalizedUpper == "NOT_FOUND" || normalizedUpper.hasPrefix("NOT_FOUND") {
-                    let abstained = AnswerResult(
-                        question: cleanedQuestion,
-                        status: .notFound,
-                        answerText: "I couldn't find anything in your indexed files that directly answers that question.",
-                        segments: [],
-                        citations: [],
-                        weakMatches: Array(hits.prefix(3)),
-                        searchedDocumentCount: scopedStats.documentCount,
-                        searchedChunkCount: scopedStats.chunkCount,
-                        elapsedMilliseconds: elapsedMs(),
-                        engine: .localLLM(model: llmConfig.modelName)
-                    )
-                    if saveToHistory {
-                        try? await database.saveHistory(abstained)
-                    }
-                    return abstained
-                }
+        // Built-in deterministic passage extraction (clean, capped, verbatim-quoted, strictly within matched item scope).
+        var synthesized = synthesizeExtractiveAnswer(
+            analyzed: analyzed,
+            citations: citations,
+            scopedTextByChunkId: scopedByChunkId,
+            preferredQuoteByChunkId: preferredQuoteByChunkId
+        )
 
-                switch Self.evaluateLLMAnswer(llmOutput, question: cleanedQuestion, citations: citations) {
-                case .verified(let text, let segments, let usedCitations):
-                    let result = AnswerResult(
-                        question: cleanedQuestion,
-                        status: .answered,
-                        answerText: text,
-                        segments: segments,
-                        citations: usedCitations,
-                        searchedDocumentCount: scopedStats.documentCount,
-                        searchedChunkCount: scopedStats.chunkCount,
-                        elapsedMilliseconds: elapsedMs(),
-                        engine: .localLLM(model: llmConfig.modelName)
-                    )
-                    if saveToHistory {
-                        try? await database.saveHistory(result)
-                    }
-                    return result
-                case .abstained:
-                    let abstained = AnswerResult(
-                        question: cleanedQuestion,
-                        status: .notFound,
-                        answerText: "I couldn't find anything in your indexed files that directly answers that question.",
-                        segments: [],
-                        citations: [],
-                        weakMatches: Array(hits.prefix(3)),
-                        searchedDocumentCount: scopedStats.documentCount,
-                        searchedChunkCount: scopedStats.chunkCount,
-                        elapsedMilliseconds: elapsedMs(),
-                        engine: .localLLM(model: llmConfig.modelName)
-                    )
-                    if saveToHistory {
-                        try? await database.saveHistory(abstained)
-                    }
-                    return abstained
-                case .invalid:
-                    // Unparseable or unverified LLM output: fall back to deterministic extractive mode.
-                    break
-                }
+        // P5: Deterministic grounded arithmetic for difference/change questions over two verified quoted figures.
+        if QuestionAnalyzer.isArithmeticDifferenceQuery(cleanedQuestion),
+           synthesized.usedCitations.count >= 2 {
+            let pair = decomposedSubQuotes ?? (synthesized.usedCitations[0].quote, synthesized.usedCitations[1].quote)
+            if let diffSummary = Self.computeGroundedNumericDifference(quoteA: pair.0, quoteB: pair.1) {
+                let diffSeg = AnswerSegment(text: diffSummary, citationIndices: [1, 2])
+                let newSegments = [diffSeg] + synthesized.segments
+                let newText = "\(diffSummary) [1][2] " + synthesized.answerText
+                synthesized = (newText, newSegments, synthesized.usedCitations)
             }
         }
 
-        // Built-in deterministic passage extraction (clean, capped, verbatim-quoted, strictly within matched item scope).
-        let synthesized = synthesizeExtractiveAnswer(
-            analyzed: analyzed,
-            citations: citations,
-            scopedTextByChunkId: scopedByChunkId
-        )
+        // P7: Surface conflict date provenance clearly when two dated sources disagree.
+        if let conflictNote = detectedConflictNote, synthesized.usedCitations.count >= 2 {
+            let noteSeg = AnswerSegment(text: conflictNote, citationIndices: [1, 2])
+            let newSegments = synthesized.segments + [noteSeg]
+            let newText = synthesized.answerText + " \(conflictNote) [1][2]"
+            synthesized = (newText, newSegments, synthesized.usedCitations)
+        }
+
         if synthesized.segments.isEmpty || synthesized.usedCitations.isEmpty {
             let notFoundResult = AnswerResult(
                 question: cleanedQuestion,
@@ -748,7 +961,7 @@ public struct AnswerEngine: Sendable {
                 answerText: "I couldn't find a clear passage in your indexed files that answers that question.",
                 segments: [],
                 citations: [],
-                weakMatches: Array(hits.prefix(3)),
+                weakMatches: selectDiverseHits(from: hits, maxTotal: 3, maxPerDocument: 1),
                 searchedDocumentCount: scopedStats.documentCount,
                 searchedChunkCount: scopedStats.chunkCount,
                 elapsedMilliseconds: elapsedMs(),
@@ -793,8 +1006,30 @@ public struct AnswerEngine: Sendable {
         var rankScore: Double { (0.50 * supportScore) + (0.50 * bodyEvidenceScore) }
     }
 
+    private struct GroundedCandidate {
+        let hit: SearchHit
+        let scopedText: String
+        let preferredQuote: String?
+        let extractedSpan: String?
+        let confidenceMargin: Double
+
+        init(
+            hit: SearchHit,
+            scopedText: String,
+            preferredQuote: String? = nil,
+            extractedSpan: String? = nil,
+            confidenceMargin: Double = 0
+        ) {
+            self.hit = hit
+            self.scopedText = scopedText
+            self.preferredQuote = preferredQuote
+            self.extractedSpan = extractedSpan
+            self.confidenceMargin = confidenceMargin
+        }
+    }
+
     private struct GroundingOutcome {
-        let directCandidates: [(hit: SearchHit, scopedText: String)]
+        let directCandidates: [GroundedCandidate]
         let relevantPassages: [(hit: SearchHit, scopedText: String)]
     }
 
@@ -807,6 +1042,30 @@ public struct AnswerEngine: Sendable {
         guard !hits.isEmpty else {
             return GroundingOutcome(directCandidates: [], relevantPassages: [])
         }
+        // P1(c) + P6: Prefer SQuAD 2.0 Extractive QA Reader (single learned answer-presence step + exact span extraction).
+        // For non-English queries, combine QA reader with Multilingual-E5 semantic grounding so there is no language cliff.
+        if CoreMLExtractiveQAReader.shared.isAvailable {
+            let qaOutcome = selectGroundedWithQAReader(
+                hits: hits,
+                analyzed: analyzed,
+                corpusDocumentCount: corpusDocumentCount,
+                adjacentByChunkId: adjacentByChunkId
+            )
+            if !qaOutcome.directCandidates.isEmpty || analyzed.language == .english {
+                return qaOutcome
+            }
+            // Non-English fallback via Multilingual-E5 semantic alignment when English QA reader is uncertain.
+            let multiDirect = selectGroundedHits(
+                hits: hits,
+                analyzed: analyzed,
+                corpusDocumentCount: corpusDocumentCount
+            ).map { GroundedCandidate(hit: $0.hit, scopedText: $0.scopedText) }
+            if !multiDirect.isEmpty {
+                return GroundingOutcome(directCandidates: multiDirect, relevantPassages: qaOutcome.relevantPassages)
+            }
+            return qaOutcome
+        }
+
         if CoreMLCrossEncoder.shared.isAvailable && (CoreMLCrossEncoder.shared.isMultilingual || analyzed.language == .english) {
             return selectGroundedWithCrossEncoder(
                 hits: hits,
@@ -819,8 +1078,700 @@ public struct AnswerEngine: Sendable {
             hits: hits,
             analyzed: analyzed,
             corpusDocumentCount: corpusDocumentCount
-        )
+        ).map { GroundedCandidate(hit: $0.hit, scopedText: $0.scopedText) }
         return GroundingOutcome(directCandidates: direct, relevantPassages: [])
+    }
+
+    /// P1(c) + P3 + P9 + P10: Single answer-presence step powered by CoreML SQuAD 2.0 Extractive QA Reader.
+    /// Replaces stacked absolute-CE / POS-compound / pre-CE vetoes with:
+    ///   1. Learned `margin = spanScore - nullScore` across overlapping 140-word windows with consistent `[Document | Section]` headers
+    ///   2. Soft expected-shape calibration (never hard-dropping before reading)
+    ///   3. Post-span `resolveItemScope` verification (if a span came from a sibling item card/row, re-read strictly inside the asked item's block!)
+    ///   4. Exact sentence expansion around `passageCharRange` for verbatim quotes.
+    private func selectGroundedWithQAReader(
+        hits: [SearchHit],
+        analyzed: AnalyzedQuestion,
+        corpusDocumentCount: Int,
+        adjacentByChunkId: [Int64: (prev: String?, next: String?)]
+    ) -> GroundingOutcome {
+        let strictLexical = analyzed.personEntities.union(analyzed.codeEntities)
+        let allEntitiesSet = strictLexical.union(Set(analyzed.otherEntities))
+        let temporalAnchors = extractTemporalAnchors(from: analyzed.raw)
+        let exploratoryQuery = isExploratoryOrTopicalQuery(analyzed)
+        let requireAllEntities = !analyzed.isMultiSubject && allEntitiesSet.count <= 3
+
+        struct QACandidate {
+            let hit: SearchHit
+            let scopedText: String
+            let quote: String
+            let spanText: String
+            let margin: Double
+            let adjustedScore: Double
+            let matchedEntities: Set<String>
+            let matchedConcreteCount: Int
+        }
+
+        var accepted: [QACandidate] = []
+        var relevantPool: [(hit: SearchHit, scopedText: String, score: Double)] = []
+        let candidateLimit = analyzed.isMultiSubject ? 6 : 5
+
+        let nonEntitySubjects = analyzed.concreteSubjectNouns.filter { !allEntitiesSet.contains($0) }
+        var concreteQueryTerms = Set(nonEntitySubjects)
+        for p in analyzed.propertyModifierNouns where !allEntitiesSet.contains(p) { concreteQueryTerms.insert(p) }
+        if let h = analyzed.askedHeadAttribute, !allEntitiesSet.contains(h) { concreteQueryTerms.insert(h) }
+
+        // Precompute folded tokens of top retrieved hits for pure corpus-level cross-document split detection:
+        // if the user asks for an adjacent noun compound `(n1, n2)` and a passage has ONLY `n1` while ANOTHER
+        // document in the library literally contains `n2`, then `n2` is a real distinct term (not a paraphrase)
+        // that lives in a different document -> reject cross-document compound splicing!
+        let corpusTopFolded: [(docId: Int64, folded: String, tokens: Set<String>, stems: Set<String>)] = hits.prefix(6).map { h in
+            let f = IndexCryptoStore.foldToken("\(h.chunk.documentTitle) \(h.chunk.heading ?? "") \(h.chunk.text)")
+            let toks = Set(TextTokenizer.allTokens(from: f))
+            let stems = Set(toks.map { TextTokenizer.stem($0) })
+            return (h.chunk.documentId, f, toks, stems)
+        }
+
+        for (hitIdx, hit) in hits.prefix(candidateLimit).enumerated() {
+            // Early-exit optimization: once top 4 candidates are scored (preserving P7 recency conflict checks
+            // and low-memory multi-chunk recall) and we have a high-confidence answer, skip tail chunks.
+            if !analyzed.isMultiSubject, hitIdx >= 4, let best = accepted.max(by: { $0.margin < $1.margin }), best.margin >= 6.0 {
+                break
+            }
+
+            let chunk = hit.chunk
+            let rawHeader = [chunk.documentTitle, chunk.heading, chunk.documentAuthor]
+                .compactMap { $0 }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .joined(separator: " | ")
+            let fullSearchable = IndexCryptoStore.foldToken("\(rawHeader)\n\(chunk.text)")
+            let fullTokens = Set(TextTokenizer.allTokens(from: fullSearchable))
+            let fullStems = Set(fullTokens.map { TextTokenizer.stem($0) })
+
+            // Hard check 1: explicit user-quoted phrases must appear verbatim.
+            if !analyzed.quotedPhrases.isEmpty {
+                let allQuotedMatch = analyzed.quotedPhrases.allSatisfy { fullSearchable.contains(IndexCryptoStore.foldToken($0)) }
+                if !allQuotedMatch { continue }
+            }
+
+            // Hard check 2: strict personal names and alphanumeric codes (e.g. model/booking IDs)
+            // must appear lexically for single-subject queries (prevents answering about a different person/code).
+            let missingStrict = strictLexical.contains { tok in
+                !containsTermOrStem(tok, inFolded: fullSearchable, tokens: fullTokens, stems: fullStems)
+            }
+            if requireAllEntities && missingStrict {
+                continue
+            }
+
+            // Build contextual header consistent across every sliding window (P9).
+            var headerParts: [String] = []
+            if !chunk.documentTitle.isEmpty { headerParts.append("Document: \(chunk.documentTitle)") }
+            if let h = chunk.heading, !h.isEmpty { headerParts.append("Section: \(h)") }
+            if let author = chunk.documentAuthor, !author.isEmpty { headerParts.append("From: \(author)") }
+            let qaHeader = headerParts.joined(separator: " | ")
+
+            // Score strictly on `chunk.text` (NEVER glue adjacent chunks' text onto a chunk,
+            // which would misattribute a neighboring chunk's answer and locator to this chunk!).
+            guard var qaRes = CoreMLExtractiveQAReader.shared.read(
+                query: analyzed.raw,
+                passage: chunk.text,
+                header: qaHeader
+            ) else {
+                continue
+            }
+
+            // Post-span structural item-scope verification (P1):
+            // If this passage has multiple distinct item blocks/cards/rows and the question targets one item,
+            // verify the extracted span actually came from THAT item's block — if not, re-read strictly inside `scopedText`!
+            var effectiveScope = chunk.text
+            var effectiveSharedHeader = ""
+            if requireAllEntities && !allEntitiesSet.isEmpty {
+                guard let resolved = resolveItemScope(
+                    chunk: chunk,
+                    headerText: rawHeader,
+                    analyzed: analyzed,
+                    allEntities: allEntitiesSet,
+                    strictLexical: strictLexical,
+                    requireAllEntitiesInSinglePassage: true
+                ) else {
+                    // Required entities never co-occur in any single structural block (cross-item trap).
+                    continue
+                }
+                effectiveScope = resolved.scopedText
+                effectiveSharedHeader = resolved.sharedHeader
+                if effectiveScope.count < chunk.text.count - 12 {
+                    let normScope = Self.normalizeWS("\(resolved.sharedHeader) \(effectiveScope)")
+                    let normSpan = Self.normalizeWS(qaRes.answerText)
+                    if normSpan.isEmpty || !normScope.contains(normSpan) {
+                        // Span came from a sibling item block -> re-evaluate strictly on the target item's scoped block!
+                        let scopedHeader = [qaHeader, resolved.sharedHeader].filter { !$0.isEmpty }.joined(separator: " | ")
+                        guard let reRead = CoreMLExtractiveQAReader.shared.read(
+                            query: analyzed.raw,
+                            passage: effectiveScope,
+                            header: scopedHeader
+                        ) else {
+                            continue
+                        }
+                        qaRes = reRead
+                    }
+                }
+            } else if requireAllEntities && allEntitiesSet.isEmpty && !analyzed.concreteSubjectNouns.isEmpty {
+                if let resolved = resolveItemScope(
+                    chunk: chunk,
+                    headerText: rawHeader,
+                    analyzed: analyzed,
+                    allEntities: [],
+                    strictLexical: [],
+                    requireAllEntitiesInSinglePassage: true
+                ), resolved.scopedText.count < chunk.text.count - 12 {
+                    effectiveSharedHeader = resolved.sharedHeader
+                    let normScope = Self.normalizeWS("\(resolved.sharedHeader) \(resolved.scopedText)")
+                    let normSpan = Self.normalizeWS(qaRes.answerText)
+                    if normSpan.isEmpty || !normScope.contains(normSpan) {
+                        let scopedHeader = [qaHeader, resolved.sharedHeader].filter { !$0.isEmpty }.joined(separator: " | ")
+                        if let reRead = CoreMLExtractiveQAReader.shared.read(
+                            query: analyzed.raw,
+                            passage: resolved.scopedText,
+                            header: scopedHeader
+                        ) {
+                            qaRes = reRead
+                            effectiveScope = resolved.scopedText
+                        }
+                    } else {
+                        effectiveScope = resolved.scopedText
+                    }
+                }
+            }
+
+            // Verify concrete subject & asked-attribute grounding on the scoped block (zero domain word lists):
+            // Note: `resolveItemScope` promotes a leading `# Heading` into `effectiveSharedHeader`;
+            // only treat the chunk as narrowed by sibling-block splitting when actual body content beyond
+            // `effectiveSharedHeader` was discarded!
+            let wasNarrowedByScope = (effectiveScope.count + effectiveSharedHeader.count) < (chunk.text.count - 16)
+            // Pure structural sibling-property trap invariant:
+            // If `resolveItemScope` isolated one item from a multi-item passage (`wasNarrowedByScope`),
+            // and a concrete asked noun/attribute appears in the *discarded sibling blocks* of `chunk.text`
+            // but is ABSENT from the target item's `effectiveSharedHeader + effectiveScope`, then the asked
+            // property belongs to a different item in the same file -> reject immediately (zero domain word lists!).
+            if wasNarrowedByScope && !exploratoryQuery && !concreteQueryTerms.isEmpty {
+                let targetFolded = IndexCryptoStore.foldToken("\(effectiveSharedHeader) \(effectiveScope)")
+                let targetTokens = Set(TextTokenizer.allTokens(from: targetFolded))
+                let targetStems = Set(targetTokens.map { TextTokenizer.stem($0) })
+                let fullChunkFolded = IndexCryptoStore.foldToken(chunk.text)
+                let fullChunkTokens = Set(TextTokenizer.allTokens(from: fullChunkFolded))
+                let fullChunkStems = Set(fullChunkTokens.map { TextTokenizer.stem($0) })
+                let askedTermLivesOnlyInSibling = concreteQueryTerms.contains { term in
+                    !containsTermStemOrMorph(term, inFolded: targetFolded, tokens: targetTokens, stems: targetStems)
+                        && containsTermStemOrMorph(term, inFolded: fullChunkFolded, tokens: fullChunkTokens, stems: fullChunkStems)
+                }
+                if askedTermLivesOnlyInSibling {
+                    continue
+                }
+            }
+
+            // Pure corpus-level cross-document compound split guard (zero domain word lists):
+            // If an adjacent noun compound `(n1, n2)` has ONLY one half in this passage (`has1 != has2`)
+            // AND another top retrieved document literally contains BOTH the missing half AND the asked
+            // head attribute / predicate (proving the two halves come from two different records!), reject!
+            if !exploratoryQuery && requireAllEntities && !analyzed.adjacentNounCompounds.isEmpty {
+                let targetFolded = IndexCryptoStore.foldToken("\(rawHeader) \(effectiveSharedHeader) \(effectiveScope)")
+                let targetTokens = Set(TextTokenizer.allTokens(from: targetFolded))
+                let targetStems = Set(targetTokens.map { TextTokenizer.stem($0) })
+                let askedPredicate = analyzed.askedHeadAttribute ?? analyzed.propertyModifierNouns.first
+                let isCrossDocCompoundSplit = analyzed.adjacentNounCompounds.contains { (n1, n2) in
+                    if allEntitiesSet.contains(n1) || allEntitiesSet.contains(n2) { return false }
+                    let h1 = containsTermStemOrMorph(n1, inFolded: targetFolded, tokens: targetTokens, stems: targetStems)
+                    let h2 = containsTermStemOrMorph(n2, inFolded: targetFolded, tokens: targetTokens, stems: targetStems)
+                    guard h1 != h2 else { return false }
+                    let missing = h1 ? n2 : n1
+                    return corpusTopFolded.prefix(4).contains { other in
+                        guard other.docId != chunk.documentId,
+                              containsTermStemOrMorph(missing, inFolded: other.folded, tokens: other.tokens, stems: other.stems) else {
+                            return false
+                        }
+                        if let pred = askedPredicate {
+                            return containsTermStemOrMorph(pred, inFolded: other.folded, tokens: other.tokens, stems: other.stems)
+                        }
+                        return false
+                    }
+                }
+                if isCrossDocCompoundSplit {
+                    continue
+                }
+            }
+            // When `resolveItemScope` narrowed an email/multi-item chunk to a specific participant or item slice,
+            // verify asked concrete concepts against `effectiveScope` itself (preventing an email Subject line
+            // or document title from falsely legitimizing an unrelated participant's sentence!).
+            let conceptCheckText = wasNarrowedByScope ? effectiveScope : "\(rawHeader) \(effectiveSharedHeader) \(effectiveScope)"
+            let scopeSearchable = IndexCryptoStore.foldToken(conceptCheckText)
+            let scopeTokens = Set(TextTokenizer.allTokens(from: scopeSearchable))
+            let scopeStems = Set(scopeTokens.map { TextTokenizer.stem($0) })
+
+            // 1) Off-topic guard: if the question names concrete non-generic subject/attribute terms
+            //    and ZERO of them match lexically/morphologically in the scoped passage, allow strong
+            //    SQuAD 2.0 QA margins on un-narrowed single-topic passages (genuine paraphrases!),
+            //    while blocking off-topic generic-word collisions like "fee" on wrong docs.
+            let matchedConcrete = concreteQueryTerms.filter {
+                containsTermStemOrMorph($0, inFolded: scopeSearchable, tokens: scopeTokens, stems: scopeStems)
+            }.count
+            if !concreteQueryTerms.isEmpty && !exploratoryQuery && matchedConcrete == 0 {
+                let strongParaphraseQA = !wasNarrowedByScope && qaRes.margin >= 4.5 && hit.semanticScore >= 0.80
+                if !strongParaphraseQA {
+                    let bodyAlign = embedder.maxSimAlignment(
+                        queryTokens: Array(concreteQueryTerms.prefix(5)),
+                        documentText: effectiveScope,
+                        language: analyzed.language
+                    )
+                    let cosRescue = !wasNarrowedByScope && hit.semanticScore >= 0.83
+                    if bodyAlign.meanSim < 0.48 && !cosRescue {
+                        continue
+                    }
+                }
+            }
+
+            // 2) Structured card / key-value / semicolon-spec attribute verification:
+            //    When `resolveItemScope` isolated one item from a multi-item register (`wasNarrowedByScope`)
+            //    OR when asking about a named entity/item card (`!allEntitiesSet.isEmpty`), verify that the
+            //    asked field/modifier exists in the item's scoped block (catches wrong-field traps like
+            //    purchase date vs warranty expiry while keeping paraphrases on general single-topic notes!).
+            let isStructuredSpecLine = effectiveScope.contains(":") && (effectiveScope.contains(";") || effectiveScope.contains("|"))
+            let isCardOrSpec = isStructuredCardOrList(effectiveScope) || isStructuredSpecLine || wasNarrowedByScope
+            let runCardCheck = isCardOrSpec && (wasNarrowedByScope || !allEntitiesSet.isEmpty)
+            if !exploratoryQuery && (runCardCheck || !analyzed.adjacentNounCompounds.isEmpty) {
+                let scopeFocus = "\(rawHeader) \(effectiveSharedHeader)\n\(effectiveScope)"
+                if !passesFocusedAttributeCheck(
+                    scopedText: effectiveScope,
+                    focusContext: scopeFocus,
+                    isCardOrList: runCardCheck,
+                    fullCrossEncoderLogit: qaRes.margin,
+                    analyzed: analyzed,
+                    allEntities: allEntitiesSet
+                ) {
+                    continue
+                }
+            }
+
+            // Expand exact QA span to its enclosing verbatim sentence inside `effectiveScope` (P10).
+            // Only forward `passageCharRange` when `qaRes` was read against `effectiveScope` (same coordinate space).
+            let spanCharRange = (effectiveScope.count == chunk.text.count) ? qaRes.passageCharRange : nil
+            let verbatimQuote = expandSpanToVerbatimSentence(
+                spanText: qaRes.answerText,
+                charRange: spanCharRange,
+                in: effectiveScope,
+                fallbackChunk: chunk.text,
+                analyzed: analyzed
+            )
+
+            // Soft expected-shape calibration (P3: NEVER hard-drop before reading; only adjust acceptance/ranking).
+            var effectiveMargin = qaRes.margin
+            let spanAndQuote = "\(qaRes.answerText) \(verbatimQuote)"
+            switch analyzed.expectedShape {
+            case .monetaryAmount:
+                if containsMonetaryAmount(in: spanAndQuote) {
+                    effectiveMargin += 0.6
+                } else if qaRes.answerText.rangeOfCharacter(from: .decimalDigits) == nil {
+                    effectiveMargin -= 4.5
+                } else {
+                    effectiveMargin -= 1.8
+                }
+            case .temporal:
+                if containsTemporalExpression(in: spanAndQuote) {
+                    effectiveMargin += 0.4
+                } else {
+                    effectiveMargin -= 2.2
+                }
+            case .quantityOrAmount:
+                if containsQuantityOrAmount(in: spanAndQuote) {
+                    effectiveMargin += 0.3
+                } else {
+                    effectiveMargin -= 1.5
+                }
+            case .person, .reason, .general:
+                break
+            }
+
+            // Temporal anchor check (e.g. asking about a specific year/month that does not appear in a single-subject passage)
+            if requireAllEntities && !temporalAnchors.isEmpty {
+                let hasTemporal = temporalAnchors.allSatisfy { fullSearchable.contains($0) }
+                if !hasTemporal {
+                    effectiveMargin -= 3.5
+                }
+            }
+
+            // Deprioritize Table-of-Contents / cover-page pointers vs actual body passages
+            if isTOCOrIntroChunk(chunk.text) {
+                effectiveMargin -= 3.0
+            }
+
+            // Possessive ownership check (e.g. "Tom's passport" must not match "Maya's passport")
+            if !analyzed.possessiveRelations.isEmpty && requireAllEntities {
+                let ownerMatched = analyzed.possessiveRelations.allSatisfy { rel in
+                    containsTermOrStem(rel.owner, inFolded: scopeSearchable, tokens: scopeTokens, stems: scopeStems)
+                }
+                if !ownerMatched { continue }
+            }
+
+            let matchedEntities = allEntitiesSet.filter {
+                containsTermOrStem($0, inFolded: fullSearchable, tokens: fullTokens, stems: fullStems)
+            }
+
+            // Single learned answer-presence threshold (SQuAD 2.0 margin = spanScore - nullScore).
+            // Positive margin => model predicts passage answers the question; negative => unanswerable.
+            let minMargin = analyzed.language == .english ? 0.5 : 1.0
+            let concreteCoverage = concreteQueryTerms.isEmpty
+                ? 0.0
+                : (Double(matchedConcrete) / Double(concreteQueryTerms.count))
+            if effectiveMargin >= minMargin && !qaRes.answerText.isEmpty {
+                let rankScore = effectiveMargin
+                    + (0.85 * hit.combinedScore)
+                    + (Double(matchedEntities.count) * 0.25)
+                    + (concreteCoverage * 2.5)
+                accepted.append(QACandidate(
+                    hit: hit,
+                    scopedText: effectiveScope,
+                    quote: verbatimQuote,
+                    spanText: qaRes.answerText,
+                    margin: qaRes.margin,
+                    adjustedScore: rankScore,
+                    matchedEntities: matchedEntities,
+                    matchedConcreteCount: matchedConcrete
+                ))
+            } else if exploratoryQuery && (effectiveMargin >= -2.5 || hit.combinedScore >= 0.45) {
+                relevantPool.append((hit: hit, scopedText: effectiveScope, score: effectiveMargin + hit.combinedScore))
+            }
+        }
+
+        // If exploratory/topical query had no crisp single span, surface relevant passages cleanly.
+        if accepted.isEmpty && !relevantPool.isEmpty {
+            let sortedRel = relevantPool.sorted { $0.score > $1.score }
+            return GroundingOutcome(
+                directCandidates: [],
+                relevantPassages: sortedRel.map { ($0.hit, $0.scopedText) }
+            )
+        }
+
+        // When at least one accepted passage directly matches the question's concrete terms,
+        // drop zero-overlap paraphrase rescues so an adjacent/loosely related cue can never steal rank #1.
+        let hasDirectConcreteMatch = !concreteQueryTerms.isEmpty && accepted.contains { $0.matchedConcreteCount > 0 }
+        let filteredAccepted = hasDirectConcreteMatch
+            ? accepted.filter { $0.matchedConcreteCount > 0 }
+            : accepted
+
+        // Rank accepted candidates by adjusted QA margin + retrieval score.
+        let sorted = filteredAccepted.sorted { $0.adjustedScore > $1.adjustedScore }
+
+        // On single-subject queries, drop weak runner-up citations far below the top QA margin
+        // (keeps close secondary confirmations and recency-conflict candidates within 2.5 logits).
+        let finalRanked: [QACandidate]
+        if !analyzed.isMultiSubject, let top = sorted.first {
+            finalRanked = sorted.filter { $0.margin >= top.margin - 2.5 && $0.adjustedScore >= top.adjustedScore - 2.5 }
+        } else {
+            finalRanked = sorted
+        }
+
+        // Multi-subject union coverage: if asking about 2+ entities, prioritize covering all entities across top passages.
+        if analyzed.isMultiSubject && allEntitiesSet.count >= 2 && finalRanked.count >= 2 {
+            var chosen: [QACandidate] = []
+            var covered = Set<String>()
+            var remaining = finalRanked
+            while !remaining.isEmpty && chosen.count < 3 {
+                let bestIdx = remaining.indices.max { a, b in
+                    let gainA = remaining[a].matchedEntities.subtracting(covered).count
+                    let gainB = remaining[b].matchedEntities.subtracting(covered).count
+                    if gainA != gainB { return gainA < gainB }
+                    return remaining[a].adjustedScore < remaining[b].adjustedScore
+                } ?? 0
+                let pick = remaining.remove(at: bestIdx)
+                chosen.append(pick)
+                covered.formUnion(pick.matchedEntities)
+            }
+            return GroundingOutcome(
+                directCandidates: chosen.map {
+                    GroundedCandidate(
+                        hit: $0.hit,
+                        scopedText: $0.scopedText,
+                        preferredQuote: $0.quote,
+                        extractedSpan: $0.spanText,
+                        confidenceMargin: $0.margin
+                    )
+                },
+                relevantPassages: []
+            )
+        }
+
+        return GroundingOutcome(
+            directCandidates: finalRanked.map {
+                GroundedCandidate(
+                    hit: $0.hit,
+                    scopedText: $0.scopedText,
+                    preferredQuote: $0.quote,
+                    extractedSpan: $0.spanText,
+                    confidenceMargin: $0.margin
+                )
+            },
+            relevantPassages: []
+        )
+    }
+
+    /// Expands a QA reader's extracted span to its enclosing verbatim sentence/line inside `scopedText` (P10).
+    /// Always returns an exact substring present in `chunk.text` so verbatim quote verification is 100%.
+    private func expandSpanToVerbatimSentence(
+        spanText: String,
+        charRange: Range<Int>?,
+        in scopedText: String,
+        fallbackChunk: String,
+        analyzed: AnalyzedQuestion
+    ) -> String {
+        let units = splitCleanUnits(scopedText)
+        let normSpan = Self.normalizeWS(spanText)
+
+        if !normSpan.isEmpty {
+            // Prefer the clean unit (sentence/line) that directly contains the extracted answer span
+            // and scores highest for the question (breaks ties when a short value appears on two lines).
+            let matchingUnits = units.filter { Self.normalizeWS($0).contains(normSpan) }
+            if let best = matchingUnits.max(by: { scoreUnit($0, analyzed: analyzed) < scoreUnit($1, analyzed: analyzed) }) {
+                var quote = best.trimmingCharacters(in: .whitespacesAndNewlines)
+                if quote.count > 280 {
+                    quote = String(quote.prefix(277)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                }
+                return quote
+            }
+            // If the QA span crossed a line/sentence boundary (e.g. "Heading\nField: value"),
+            // pick the highest-scoring unit that overlaps a line of `spanText`, strongly preferring
+            // value-bearing lines (`Key: Value` or digit-bearing lines) over bare item title lines.
+            let spanLines = spanText
+                .components(separatedBy: .newlines)
+                .map { Self.normalizeWS($0) }
+                .filter { $0.count >= 3 }
+            if !spanLines.isEmpty {
+                let overlappingUnits = units.filter { unit in
+                    let nu = Self.normalizeWS(unit)
+                    return spanLines.contains { sl in nu.contains(sl) || sl.contains(nu) }
+                }
+                let kvUnits = overlappingUnits.filter { $0.contains(":") }
+                let valueUnits = !kvUnits.isEmpty
+                    ? kvUnits
+                    : overlappingUnits.filter { $0.split(whereSeparator: \.isWhitespace).count >= 5 }
+                let pool = valueUnits.isEmpty ? overlappingUnits : valueUnits
+                if let best = pool.max(by: { scoreUnit($0, analyzed: analyzed) < scoreUnit($1, analyzed: analyzed) }) {
+                    var quote = best.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if quote.count > 280 {
+                        quote = String(quote.prefix(277)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                    }
+                    return quote
+                }
+            }
+        }
+
+        // If charRange points into scopedText directly, find the sentence covering that offset.
+        if let range = charRange, !scopedText.isEmpty {
+            let chars = Array(scopedText)
+            let safeStart = min(max(0, range.lowerBound), max(0, chars.count - 1))
+            let safeEnd = min(max(safeStart, range.upperBound), chars.count)
+            // Expand left/right to line/sentence boundaries
+            var left = safeStart
+            while left > 0 && chars[left - 1] != "\n" && !(chars[left - 1] == "." && left - 1 < safeStart - 1) {
+                if safeStart - left > 140 { break }
+                left -= 1
+            }
+            var right = safeEnd
+            while right < chars.count && chars[right] != "\n" && chars[right] != "." && chars[right] != "!" && chars[right] != "?" {
+                if right - safeEnd > 140 { break }
+                right += 1
+            }
+            if right < chars.count && (chars[right] == "." || chars[right] == "!" || chars[right] == "?") {
+                right += 1
+            }
+            let slice = String(chars[left..<right]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if slice.count >= 4 && Self.normalizeWS(fallbackChunk).contains(Self.normalizeWS(slice)) {
+                return slice.count > 280 ? String(slice.prefix(277)) + "…" : slice
+            }
+        }
+
+        return extractBestQuote(from: scopedText, analyzed: analyzed)
+    }
+
+    /// P1 Post-claim item-scope verification for LLM claims: verifies that the cited quote actually
+    /// belongs to the asked item's structural block when the passage contains multiple items.
+    private func verifyQuoteWithinItemScope(
+        chunk: ChunkRecord,
+        quote: String,
+        analyzed: AnalyzedQuestion
+    ) -> Bool {
+        let strictLexical = analyzed.personEntities.union(analyzed.codeEntities)
+        let allEntitiesSet = strictLexical.union(Set(analyzed.otherEntities))
+        guard !analyzed.isMultiSubject, !allEntitiesSet.isEmpty else { return true }
+        let rawHeader = [chunk.documentTitle, chunk.heading, chunk.documentAuthor]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " | ")
+        guard let resolved = resolveItemScope(
+            chunk: chunk,
+            headerText: rawHeader,
+            analyzed: analyzed,
+            allEntities: allEntitiesSet,
+            strictLexical: strictLexical,
+            requireAllEntitiesInSinglePassage: true
+        ) else {
+            return false
+        }
+        let normScope = Self.normalizeWS("\(resolved.sharedHeader) \(resolved.scopedText)")
+        let normQuote = Self.normalizeWS(quote)
+        return !normQuote.isEmpty && normScope.contains(normQuote)
+    }
+
+    // MARK: - P7 Recency & Conflict Resolution
+
+    private static func extractDocumentDate(for chunk: ChunkRecord) -> (date: Date, label: String)? {
+        let isoFormatter = DateFormatter()
+        isoFormatter.locale = Locale(identifier: "en_US_POSIX")
+        isoFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        isoFormatter.dateFormat = "yyyy-MM-dd"
+
+        let ymFormatter = DateFormatter()
+        ymFormatter.locale = Locale(identifier: "en_US_POSIX")
+        ymFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        ymFormatter.dateFormat = "yyyy-MM"
+
+        let fileName = URL(fileURLWithPath: chunk.documentPath).lastPathComponent
+        let headerSnippet = chunk.text.components(separatedBy: "\n").prefix(6).joined(separator: "\n")
+        let searchSources = [fileName, chunk.documentTitle, headerSnippet]
+
+        // 1. Explicit YYYY-MM-DD in filename, title, or leading header lines
+        if let regex = try? NSRegularExpression(pattern: #"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b"#) {
+            for src in searchSources {
+                let ns = NSRange(src.startIndex..<src.endIndex, in: src)
+                if let m = regex.firstMatch(in: src, range: ns),
+                   let r = Range(m.range, in: src) {
+                    let s = String(src[r])
+                    if let d = isoFormatter.date(from: s) {
+                        return (d, s)
+                    }
+                }
+            }
+        }
+
+        // 2. Explicit YYYY-MM in filename or title
+        if let regex = try? NSRegularExpression(pattern: #"\b(20\d{2})-(0[1-9]|1[0-2])\b"#) {
+            for src in [fileName, chunk.documentTitle] {
+                let ns = NSRange(src.startIndex..<src.endIndex, in: src)
+                if let m = regex.firstMatch(in: src, range: ns),
+                   let r = Range(m.range, in: src) {
+                    let s = String(src[r])
+                    if let d = ymFormatter.date(from: s) {
+                        return (d, s)
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback to indexed documentDate if present
+        if let d = chunk.documentDate {
+            return (d, isoFormatter.string(from: d))
+        }
+        return nil
+    }
+
+    private func applyRecencyConflictOrdering(
+        _ candidates: [GroundedCandidate],
+        analyzed: AnalyzedQuestion
+    ) -> (candidates: [GroundedCandidate], conflictNote: String?) {
+        guard !analyzed.isMultiSubject, candidates.count >= 2 else {
+            return (candidates, nil)
+        }
+        let first = candidates[0]
+        guard let secondIdx = candidates.dropFirst().firstIndex(where: { $0.hit.chunk.documentId != first.hit.chunk.documentId }) else {
+            return (candidates, nil)
+        }
+        let second = candidates[secondIdx]
+        // Only treat as a genuine source conflict if both have solid confidence margins (within 2.5 logits of each other)
+        // AND distinct extracted spans AND distinct document dates.
+        guard abs(first.confidenceMargin - second.confidenceMargin) <= 2.5,
+              let spanA = first.extractedSpan, let spanB = second.extractedSpan,
+              Self.normalizeWS(spanA) != Self.normalizeWS(spanB),
+              let dateA = Self.extractDocumentDate(for: first.hit.chunk),
+              let dateB = Self.extractDocumentDate(for: second.hit.chunk),
+              abs(dateA.date.timeIntervalSince(dateB.date)) >= 86_400 else {
+            return (candidates, nil)
+        }
+
+        var reordered = candidates
+        let newerLabel: String
+        let olderLabel: String
+        if dateB.date > dateA.date {
+            reordered.swapAt(0, secondIdx)
+            newerLabel = dateB.label
+            olderLabel = dateA.label
+        } else {
+            newerLabel = dateA.label
+            olderLabel = dateB.label
+        }
+        let note = "Sources differ by date; preferring the newer record (\(newerLabel)) over the earlier record (\(olderLabel))."
+        return (reordered, note)
+    }
+
+    // MARK: - P5 Deterministic Grounded Arithmetic
+
+    private static func extractPrimaryMonetaryOrNumericValue(from text: String) -> (value: Double, unit: String)? {
+        // Match currency prefix or suffix first, then % or plain number (use ICU \u00A0/\u202F escapes for NSRegularExpression!)
+        let patterns: [(String, Bool)] = [
+            (#"([€$£¥₹])\s*(\d[\d\s,\u00A0\u202F]*(?:\.\d{1,2})?)"#, true),
+            (#"(\d[\d\s,\u00A0\u202F]*(?:\.\d{1,2})?)\s*(€|\$|£|¥|₹|USD|EUR|GBP|CAD|AUD|CHF|SEK|NOK|DKK|PLN|INR)\b"#, false),
+            (#"(\d[\d,]*(?:\.\d+)?)\s*(%)"#, false),
+            (#"\b(\d[\d,]*(?:\.\d+)?)\b"#, false)
+        ]
+        for (pat, prefixUnit) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
+            let ns = NSRange(text.startIndex..<text.endIndex, in: text)
+            let matches = regex.matches(in: text, range: ns)
+            for m in matches {
+                if m.numberOfRanges >= 3,
+                   let r1 = Range(m.range(at: 1), in: text),
+                   let r2 = Range(m.range(at: 2), in: text) {
+                    let unit = prefixUnit ? String(text[r1]).uppercased() : String(text[r2]).uppercased()
+                    let numRaw = prefixUnit ? String(text[r2]) : String(text[r1])
+                    let cleanNum = numRaw.replacingOccurrences(of: #"[\s,\u00A0\u202F]"#, with: "", options: .regularExpression)
+                    if let val = Double(cleanNum) {
+                        return (val, unit)
+                    }
+                } else if m.numberOfRanges >= 2, let r1 = Range(m.range(at: 1), in: text) {
+                    let cleanNum = String(text[r1]).replacingOccurrences(of: ",", with: "")
+                    if let val = Double(cleanNum), !(val >= 1900 && val <= 2100 && cleanNum.count == 4) {
+                        return (val, "")
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func computeGroundedNumericDifference(quoteA: String, quoteB: String) -> String? {
+        guard let a = extractPrimaryMonetaryOrNumericValue(from: quoteA),
+              let b = extractPrimaryMonetaryOrNumericValue(from: quoteB),
+              a.unit == b.unit else {
+            return nil
+        }
+        let diff = b.value - a.value
+        let absDiff = abs(diff)
+        guard absDiff > 1e-9 else { return nil }
+
+        let fmt = NumberFormatter()
+        fmt.numberStyle = .decimal
+        fmt.maximumFractionDigits = absDiff.truncatingRemainder(dividingBy: 1) == 0 ? 0 : 2
+
+        func formatVal(_ v: Double) -> String {
+            let numStr = fmt.string(from: NSNumber(value: v)) ?? String(format: "%.2f", v)
+            if ["$", "€", "£", "¥", "₹"].contains(a.unit) {
+                return "\(a.unit)\(numStr)"
+            } else if a.unit == "%" {
+                return "\(numStr)%"
+            } else if !a.unit.isEmpty {
+                return "\(numStr) \(a.unit)"
+            }
+            return numStr
+        }
+
+        let dir = diff > 0 ? "increase" : "decrease"
+        return "Calculated difference: \(formatVal(absDiff)) \(dir) (from \(formatVal(a.value)) to \(formatVal(b.value)))."
     }
 
     /// Neural Cross-Encoder grounding + 3-state calibrated routing (Direct Answer / Relevant Passages / Not Found).
@@ -1135,7 +2086,7 @@ public struct AnswerEngine: Sendable {
                 }
                 if !otherExists {
                     return GroundingOutcome(
-                        directCandidates: [(singleComplete.pre.hit, singleComplete.pre.scopedText)],
+                        directCandidates: [GroundedCandidate(hit: singleComplete.pre.hit, scopedText: singleComplete.pre.scopedText)],
                         relevantPassages: []
                     )
                 }
@@ -1176,7 +2127,7 @@ public struct AnswerEngine: Sendable {
                 }
                 if picked.count >= 2 && requiredTargets.isSubset(of: coveredTargets) {
                     return GroundingOutcome(
-                        directCandidates: picked.map { ($0.pre.hit, $0.pre.scopedText) },
+                        directCandidates: picked.map { GroundedCandidate(hit: $0.pre.hit, scopedText: $0.pre.scopedText) },
                         relevantPassages: []
                     )
                 }
@@ -1191,8 +2142,8 @@ public struct AnswerEngine: Sendable {
                 continue
             }
             // If an explicit named proper entity from the query is completely absent from the passage,
-            // reject unless the Cross-Encoder is overwhelmingly confident (allows genuine aliases/acronyms like k8s <-> Kubernetes
-            // while blocking Brand A <-> Brand B or Hotel Nord <-> Hotel Sud swaps).
+            // reject unless the Cross-Encoder is overwhelmingly confident (allows genuine aliases/acronyms
+            // while blocking distinct brand or entity name swaps).
             if p.missingNamedOtherEntities && s.effectiveLogit < 3.5 {
                 continue
             }
@@ -1246,7 +2197,7 @@ public struct AnswerEngine: Sendable {
             let topLogit = directPassed.map(\.effectiveLogit).max() ?? 0.0
             let filtered = directPassed.filter { $0.effectiveLogit >= max(-1.25, topLogit - 2.4) }
             return GroundingOutcome(
-                directCandidates: filtered.map { ($0.pre.hit, $0.pre.scopedText) },
+                directCandidates: filtered.map { GroundedCandidate(hit: $0.pre.hit, scopedText: $0.pre.scopedText) },
                 relevantPassages: []
             )
         }
@@ -1317,7 +2268,7 @@ public struct AnswerEngine: Sendable {
     /// 1. On structured item cards/lists, verifies that an asked item property/attribute (excluding the item's own header)
     ///    is actually present or semantically expressed in the card's body fields (catches Purchase Date vs Warranty/Coverage).
     /// 2. On noun-noun compounds `(n1, n2)` in prose, verifies that a missing compound half isn't a cross-object mismatch
-    ///    (e.g. "dishwasher compressor" matching a dishwasher's pumps or a refrigerator's compressor) without harming valid paraphrases.
+    ///    (e.g. a compound part query matching a different component on an item card) without harming valid paraphrases.
     private func passesFocusedAttributeCheck(
         scopedText: String,
         focusContext: String,
@@ -1400,20 +2351,27 @@ public struct AnswerEngine: Sendable {
                             return false
                         }
                     }
+                } else {
+                    // When running with the compact SQuAD 2.0 QA reader (no legacy Cross-Encoder bundled),
+                    // verify missing card attributes via word-level semantic alignment + bi-encoder cosine.
+                    let align = embedder.maxSimAlignment(
+                        queryTokens: criticalMissing,
+                        documentText: substantiveBody,
+                        language: analyzed.language
+                    )
+                    if align.minSim < 0.50 {
+                        let sim = embedder.usesNeuralBiEncoder
+                            ? OnDeviceEmbedder.cosineSimilarity(embedder.embedQuery(attrPhrase), embedder.embed(substantiveBody))
+                            : 0.0
+                        if sim < attrCosFloor { return false }
+                    }
                 }
             }
         }
 
-        // Check adjacent noun-noun compounds `(modifier, head)` whenever a compound half is lexically absent from focusContext.
-        // On natural prose (`!isCardOrList`), when BGE-Reranker-Base's 12-layer cross-attention is already positive (>= 0.0),
-        // trust full cross-attention for genuine synonym paraphrases ("radio channel" <-> "VHF Channel",
-        // "sleeping bag" <-> "cold-weather bag", "alder wood" <-> "alder logs").
-        // On structured item cards/registers (`isCardOrList == true`), ALWAYS verify missing compound parts so a card
-        // matching the entity header + generic word ("dishwasher" + "warranty") cannot mask a missing component ("compressor", "motor").
-        if !isCardOrList && CoreMLCrossEncoder.shared.isBGERerankerBase && fullCrossEncoderLogit >= 0.0 {
-            return true
-        }
-
+        // Check adjacent noun-noun compounds `(modifier, head)` whenever one half is lexically absent from focusContext.
+        // For full-phrase paraphrases (neither half present lexically) on prose with positive neural score, allow through.
+        // When EXACTLY ONE half is present (`has1 != has2`), verify the missing half strictly to prevent cross-item/cross-part merging.
         let focusFolded = IndexCryptoStore.foldToken(focusContext)
         let focusTokens = Set(TextTokenizer.allTokens(from: focusFolded))
         let focusStems = Set(focusTokens.map { TextTokenizer.stem($0) })
@@ -1424,10 +2382,10 @@ public struct AnswerEngine: Sendable {
             let has2 = containsTermStemOrMorph(n2, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
             if has1 && has2 { continue }
 
-            // If neither half appears lexically on non-card prose and full CE is positive, allow full-phrase paraphrase
+            // If neither half appears lexically on non-card prose and full neural margin is positive, allow full-phrase paraphrase
             if !isCardOrList && !has1 && !has2 && fullCrossEncoderLogit >= 0.0 { continue }
 
-            // Otherwise verify the missing compound part directly against the passage via Cross-Encoder + E5/BGE
+            // Otherwise verify the missing compound part directly against the passage
             let missingPart = (!has1 && !has2) ? "\(n1) \(n2)" : (!has2 ? n2 : n1)
             let compCosFloor = embedder.usesMultilingualNeuralBiEncoder ? 0.81 : 0.66
             if let ce = CoreMLCrossEncoder.shared.score(query: missingPart, passage: focusContext) {
@@ -1437,6 +2395,20 @@ public struct AnswerEngine: Sendable {
                     if sim >= compCosFloor { continue }
                 }
                 return false
+            } else if isCardOrList {
+                let missingTokens = (!has1 && !has2) ? [n1, n2] : [!has2 ? n2 : n1]
+                let align = embedder.maxSimAlignment(
+                    queryTokens: missingTokens,
+                    documentText: scopedText,
+                    language: analyzed.language
+                )
+                let strictCompCos = embedder.usesMultilingualNeuralBiEncoder ? 0.85 : 0.70
+                if align.minSim < 0.48 {
+                    let sim = embedder.usesNeuralBiEncoder
+                        ? OnDeviceEmbedder.cosineSimilarity(embedder.embedQuery(missingPart), embedder.embed(scopedText))
+                        : 0.0
+                    if sim < strictCompCos { return false }
+                }
             }
         }
         return true
@@ -1719,7 +2691,7 @@ public struct AnswerEngine: Sendable {
             }()
 
             // 6a. Adjacent noun-noun compounds (N1 N2): protect against contrasting modifiers or completely absent compounds
-            //     while permitting genuine paraphrases (e.g. "wood cladding" <-> "larch cladding", "fertilizer ratio" <-> "fertilize ... formula").
+            //     while permitting genuine semantic paraphrases and related material terms).
             for (n1, n2) in analyzed.adjacentNounCompounds {
                 if allEntitiesSet.contains(n1) || allEntitiesSet.contains(n2) { continue }
                 let m1Lex = containsTermStemOrMorph(n1, inFolded: focusFolded, tokens: focusTokens, stems: focusStems)
@@ -2689,10 +3661,20 @@ public struct AnswerEngine: Sendable {
         return false
     }
 
-    /// Explicit currency or monetary amount detector (for cost/price/fee/pay questions).
-    private func containsMonetaryAmount(in text: String) -> Bool {
-        let currencyPattern = #"(?:[$€£¥₹]\s*\d[\d,.\s]*|\d[\d,.]*\s*(?:[$€£¥₹]|USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|dollars?|euros?|pounds?|yen|rupees?|francs?|kroner?|kr)\b|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF)\s*\d[\d,.]*)"#
+    /// Explicit currency or monetary amount detector (P3: supports prefix & suffix currency symbols across locales,
+    /// plus regular and narrow no-break space thousands separators such as "350 €", "1 150 €", "$1,250.50", "CHF 450").
+    public static func containsMonetaryAmount(in text: String) -> Bool {
+        let sep = #"[,\.\s\u{00A0}\u{202F}]"#
+        let currencyPattern =
+            #"(?:[$€£¥₹]\s*\d(?:[\d]|"# + sep + #"(?=\d))*"# +
+            #"|\d(?:[\d]|"# + sep + #"(?=\d))*[\s\u{00A0}\u{202F}]*[$€£¥₹]"# +
+            #"|\d(?:[\d]|"# + sep + #"(?=\d))*[\s\u{00A0}\u{202F}]*(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SEK|NOK|DKK|PLN|CZK|dollars?|euros?|pounds?|yen|rupees?|francs?|kroner?|kr)\b"# +
+            #"|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SEK|NOK|DKK|PLN|CZK)[\s\u{00A0}\u{202F}]*\d(?:[\d]|"# + sep + #"(?=\d))*)"#
         return text.range(of: currencyPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private func containsMonetaryAmount(in text: String) -> Bool {
+        Self.containsMonetaryAmount(in: text)
     }
 
     /// General multilingual quantity/amount detector (currencies, percentages, decimals, numeric digits, or spelled-out numbers).
@@ -2876,7 +3858,8 @@ public struct AnswerEngine: Sendable {
     private func synthesizeExtractiveAnswer(
         analyzed: AnalyzedQuestion,
         citations: [Citation],
-        scopedTextByChunkId: [Int64: String] = [:]
+        scopedTextByChunkId: [Int64: String] = [:],
+        preferredQuoteByChunkId: [Int64: String] = [:]
     ) -> (answerText: String, segments: [AnswerSegment], usedCitations: [Citation]) {
         var segments: [AnswerSegment] = []
         var seenNormalized = Set<String>()
@@ -2885,6 +3868,35 @@ public struct AnswerEngine: Sendable {
 
         for citation in citations {
             if totalChars >= Self.maxExtractiveAnswerCharacters { break }
+
+            // When our SQuAD 2.0 QA reader already pinned the exact answering sentence verbatim,
+            // lead with that exact verified sentence (P1(c), P10).
+            // Exception: for multi-subject queries hitting a single chunk (e.g. two items in one register),
+            // allow multi-unit extraction unless dual decomposition already combined both sub-quotes.
+            if let preferred = preferredQuoteByChunkId[citation.chunk.id],
+               !(analyzed.isMultiSubject && citations.count == 1 && !preferred.contains(" · ")) {
+                let cleanedPref = Self.cleanMarkdownSyntaxStatic(preferred)
+                if cleanedPref.count >= 4 {
+                    let clipped = cleanedPref.count > 320
+                        ? String(cleanedPref.prefix(317)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                        : cleanedPref
+                    let normKey = String(clipped.lowercased().prefix(64))
+                    if !seenNormalized.contains(normKey) {
+                        seenNormalized.insert(normKey)
+                        let newIndex = keptCitations.count + 1
+                        keptCitations.append(Citation(
+                            index: newIndex,
+                            chunk: citation.chunk,
+                            quote: citation.quote,
+                            score: citation.score
+                        ))
+                        let claimText = ensureSentencePunctuation(clipped)
+                        segments.append(AnswerSegment(text: claimText, citationIndices: [newIndex]))
+                        totalChars += clipped.count
+                        continue
+                    }
+                }
+            }
 
             let textToExtract = scopedTextByChunkId[citation.chunk.id] ?? citation.chunk.text
             let titleText = "\(citation.chunk.documentTitle) \(citation.chunk.heading ?? "")"
@@ -3039,11 +4051,12 @@ public struct AnswerEngine: Sendable {
     }
 
     /// Evaluates an LLM response and explicitly distinguishes intentional abstention (`{"answerable": false}`)
-    /// from malformed/unverified output so abstentions NEVER fall through to extractive mode (P1-4).
+    /// from malformed/unverified output so abstentions NEVER fall through to extractive mode (P1-4, P1).
     public static func evaluateLLMAnswer(
         _ rawText: String,
         question: String,
-        citations: [Citation]
+        citations: [Citation],
+        scopeChecker: ((ChunkRecord, String) -> Bool)? = nil
     ) -> LLMVerificationResult {
         guard !citations.isEmpty else { return .invalid }
 
@@ -3063,6 +4076,10 @@ public struct AnswerEngine: Sendable {
                 // NOT the entire 180-word chunk (prevents attributing Item B's fact to Item A in ANS-11!).
                 let scopedEvidence = "\(chunk.documentTitle) \(chunk.documentAuthor ?? "") \(claim.quote)"
                 guard claimFactsSupportedInSpan(claim: claim.text, evidenceSpan: scopedEvidence) else {
+                    continue
+                }
+                // P1 Post-claim item-scope verification: verify the quote belongs to the asked item block.
+                if let scopeChecker, !scopeChecker(chunk, claim.quote) {
                     continue
                 }
                 verified.append((claim.text.trimmingCharacters(in: .whitespacesAndNewlines), claim.passage, claim.quote))

@@ -50,17 +50,23 @@ public enum UpdateVerificationError: Error, LocalizedError, Equatable, Sendable 
 /// Verifies Ed25519-signed `version.json` manifests and enforces `https://ormma.app/` origin restriction.
 public enum UpdateVerifier {
     /// Separate Ed25519 update-signing public key (distinct from the license-signing key).
-    /// Release builds inject `OrmmaUpdatePublicKey` via Info.plist / build configuration.
+    /// Release builds MUST inject `OrmmaUpdatePublicKey` via Info.plist; dev fallback is DEBUG-only (S3).
+    #if DEBUG
     public static let fallbackPublicKeyBase64 = "a5nQ2H4lB2hJ9hK9V9nE2H4vK6jF0qR7bT8wM5xP3zA="
+    #endif
 
     public static var configuredPublicKeyBase64: String {
         if let infoVal = Bundle.main.infoDictionary?["OrmmaUpdatePublicKey"] as? String {
             let trimmed = infoVal.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !trimmed.contains("REPLACE_WITH") {
+            if !trimmed.isEmpty && !trimmed.contains("REPLACE_WITH") && !trimmed.contains("DEV_PLACEHOLDER") {
                 return trimmed
             }
         }
+        #if DEBUG
         return fallbackPublicKeyBase64
+        #else
+        return ""
+        #endif
     }
 
     public static func isAllowedDownloadURL(_ raw: String) -> Bool {

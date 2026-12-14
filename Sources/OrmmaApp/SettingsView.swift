@@ -1,5 +1,6 @@
 import AppKit
 import OrmmaCore
+import OrmmaLLM
 import SwiftUI
 
 struct SettingsView: View {
@@ -32,7 +33,7 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.license)
         }
-        .frame(width: 680, height: 480)
+        .frame(width: 700, height: 540)
         .background(SettingsWindowConfigurator())
         .sheet(isPresented: $state.showLibraryFilesSheet) {
             LibraryFilesView(state: state)
@@ -67,14 +68,19 @@ struct SettingsView: View {
         Form {
             Section("Local Storage & Privacy") {
                 LabeledContent("Network access") {
-                    Text(state.llmConfig.enabled ? "Loopback only (127.0.0.1)" : "Offline (no network requests)")
-                        .foregroundStyle(OrmmaTheme.inkSecondary)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(state.llmConfig.enabled ? "Loopback only (127.0.0.1)" : "Offline (no background requests)")
+                            .foregroundStyle(OrmmaTheme.inkSecondary)
+                        Text("Manual \"Check for Updates\" sends IP & macOS User-Agent to ormma.app.")
+                            .font(.caption2)
+                            .foregroundStyle(OrmmaTheme.inkTertiary)
+                    }
                 }
                 LabeledContent("Index encryption") {
-                    Text("AES-256-GCM encrypted at rest with local key")
+                    Text("AES-256-GCM at rest (content, paths & metadata) · Keychain key")
                         .foregroundStyle(OrmmaTheme.inkSecondary)
                 }
-                LabeledContent("On-device embeddings") {
+                LabeledContent("On-device models") {
                     Text(OnDeviceEmbedder.shared.backendDescription)
                         .foregroundStyle(OrmmaTheme.inkSecondary)
                 }
@@ -85,7 +91,7 @@ struct SettingsView: View {
                 }
                 LabeledContent("Index file") {
                     HStack(spacing: 8) {
-                        Text(state.databasePathDisplay)
+                        Text(state.databasePathAbbreviated)
                             .font(OrmmaTheme.metaLabelFont)
                             .foregroundStyle(OrmmaTheme.inkSecondary)
                             .lineLimit(1)
@@ -95,6 +101,40 @@ struct SettingsView: View {
                         }
                         .controlSize(.small)
                     }
+                }
+                Picker("Keep question history", selection: Binding(
+                    get: { state.historyRetention },
+                    set: { newMode in
+                        Task { await state.setHistoryRetention(newMode) }
+                    }
+                )) {
+                    ForEach(HistoryRetention.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+            }
+
+            Section("Verifiable Privacy Proof") {
+                let integrity = CoreMLModelLocator.verifyAllBundledModels()
+                LabeledContent("Model SHA-256 manifest") {
+                    Text(integrity.verified ? "Verified (\(integrity.fileCount) files · \(integrity.digestShort))" : "Not verified (\(integrity.digestShort))")
+                        .font(OrmmaTheme.metaLabelFont)
+                        .foregroundStyle(integrity.verified ? OrmmaTheme.trustGreen : OrmmaTheme.errorInk)
+                }
+                LabeledContent("Sandboxed parser & MCP") {
+                    Text("App Sandbox · Zero CFNetwork linkage in OrmmaParser.xpc & ormma-mcp")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkSecondary)
+                }
+                HStack {
+                    Text("Verify entitlements and binary linkage yourself in Terminal:")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+                    Spacer()
+                    Button("Copy Verification Commands") {
+                        state.copyString(state.privacyVerificationCommands, confirmation: "Copied codesign & otool verification commands")
+                    }
+                    .controlSize(.small)
                 }
             }
 
@@ -149,7 +189,30 @@ struct SettingsView: View {
 
     private var localModelTab: some View {
         Form {
-            Section("Local Model Synthesis (Ollama)") {
+            Section("On-Device Answering Engines") {
+                LabeledContent("Built-in Extractive QA") {
+                    Text("Active (MiniLM SQuAD 2.0 Int8 · 100% offline)")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.trustGreen)
+                }
+
+                Toggle("Use Apple Foundation Models when available", isOn: Binding(
+                    get: { state.llmConfig.preferAppleFoundationModels },
+                    set: { newVal in
+                        state.llmConfig.preferAppleFoundationModels = newVal
+                        state.saveLLMConfig()
+                    }
+                ))
+                .disabled(!AppleFoundationModelsSupport.isAvailable)
+
+                LabeledContent("Apple Foundation Models") {
+                    Text(AppleFoundationModelsSupport.statusSummary)
+                        .font(.caption)
+                        .foregroundStyle(AppleFoundationModelsSupport.isAvailable ? OrmmaTheme.trustGreen : OrmmaTheme.inkTertiary)
+                }
+            }
+
+            Section("Optional Local Ollama (3B+ Recommended)") {
                 Toggle("Use local Ollama for plain-language answers", isOn: Binding(
                     get: { state.llmConfig.enabled },
                     set: { newVal in
@@ -161,7 +224,7 @@ struct SettingsView: View {
                     }
                 ))
 
-                Text("Each generated claim must quote a verbatim span from its cited passage and pass localized fact checking before being shown. Unverified claims are dropped.")
+                Text("Each generated claim must quote a verbatim span from its cited passage and pass localized fact & item-scope checking before being shown. Unverified claims are dropped.")
                     .font(.caption)
                     .foregroundStyle(OrmmaTheme.inkSecondary)
             }
@@ -267,6 +330,18 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(OrmmaTheme.inkTertiary)
                 } else {
+                    HStack {
+                        Text(state.mcpTodaySummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(OrmmaTheme.inkSecondary)
+                        Spacer()
+                        if state.folders.contains(where: \.mcpShared) {
+                            Button("Revoke All Sharing", role: .destructive) {
+                                Task { await state.revokeAllMCPSharing() }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                     ForEach(state.folders) { folder in
                         Toggle(isOn: Binding(
                             get: { folder.mcpShared },
@@ -438,7 +513,7 @@ struct SettingsView: View {
                 switch state.licenseState {
                 case .licensed(let payload, let fingerprint):
                     LabeledContent("Licensed to") {
-                        Text(payload.name)
+                        Text(payload.displayNameOrFallback)
                             .fontWeight(.medium)
                     }
                     if !payload.displayIdentifier.isEmpty {
