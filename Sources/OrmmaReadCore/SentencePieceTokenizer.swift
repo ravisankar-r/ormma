@@ -222,7 +222,7 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
     /// XLM-RoBERTa single sequence encoding: `<s> tokens... </s> <pad>...` (`padId = 1`).
     public func encodeSingle(
         _ text: String,
-        bucketLengths: [Int] = [24, 48, 96, 160, 256]
+        bucketLengths: [Int] = [32, 64, 128, 192, 256]
     ) -> SingleEncoding {
         let maxLen = bucketLengths.last ?? 256
         let tokens = tokenizeToIds(text, maxTokens: max(1, maxLen - 2))

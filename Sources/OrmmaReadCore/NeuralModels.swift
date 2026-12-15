@@ -376,8 +376,7 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
         didAttemptLoad = false
     }
 
-    /// Batches multiple passages using true CoreML tensor batching (`[8, 48/96/160]`) and concurrent CPU workers
-    /// for bulk indexing (3-4x Intel throughput while draining autorelease pools every batch).
+    /// Embeds many passages for bulk indexing, one static-batch-1 prediction each, draining the autorelease pool per item.
     public func embedPassages(_ texts: [String]) -> [[Float]?] {
         guard !texts.isEmpty else { return [] }
         if texts.count == 1 { return [embedPassage(texts[0])] }
@@ -406,7 +405,7 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                 let padId: Int32
             }
             var itemsByBucket: [Int: [EncodedItem]] = [:]
-            let buckets = [24, 48, 96, 160, 256]
+            let buckets = [32, 64, 128, 192, 256]
 
             for (idx, raw) in texts.enumerated() {
                 let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,22 +414,12 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                 switch tokenizer {
                 case .sentencePiece(let spm):
                     let enc = spm.encodeSingle(prefixed, bucketLengths: buckets)
-                    // Promote L=24 into L=48 when batching >= 8 short texts so they hit the [8, 48] batch shape
-                    let bucket = (enc.sequenceLength == 24 && texts.count >= 8) ? 48 : enc.sequenceLength
-                    var ids = enc.inputIds
-                    var mask = enc.attentionMask
-                    if bucket > ids.count {
-                        ids.append(contentsOf: repeatElement(spm.padId, count: bucket - ids.count))
-                        mask.append(contentsOf: repeatElement(0, count: bucket - mask.count))
-                    }
-                    itemsByBucket[bucket, default: []].append(EncodedItem(index: idx, inputIds: ids, attentionMask: mask, seqLen: bucket, padId: spm.padId))
+                    itemsByBucket[enc.sequenceLength, default: []].append(EncodedItem(index: idx, inputIds: enc.inputIds, attentionMask: enc.attentionMask, seqLen: enc.sequenceLength, padId: spm.padId))
                 case .wordPiece(let wp):
                     let enc = wp.encodeSingle(prefixed, bucketLengths: buckets)
                     itemsByBucket[enc.sequenceLength, default: []].append(EncodedItem(index: idx, inputIds: enc.inputIds, attentionMask: enc.attentionMask, seqLen: enc.sequenceLength, padId: wp.padId))
                 }
             }
-
-            let supportedBatch8Buckets: Set<Int> = [48, 96, 160]
 
             @Sendable func runSingleItem(_ item: EncodedItem, using m: MLModel) -> [Float]? {
                 autoreleasepool {
@@ -442,76 +431,9 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                 }
             }
 
-            @Sendable func runBatch8(_ slice: [EncodedItem], seqLen: Int, using m: MLModel) -> [[Float]?]? {
-                guard let embTable, slice.count == 8 else { return nil }
-                return autoreleasepool {
-                    guard let embedsArray = try? MLMultiArray(shape: [8, NSNumber(value: seqLen), NSNumber(value: embTable.dim)], dataType: .float32),
-                          let maskArray = try? MLMultiArray(shape: [8, NSNumber(value: seqLen)], dataType: .int32),
-                          let posArray = try? MLMultiArray(shape: [8, NSNumber(value: seqLen)], dataType: .int32) else {
-                        return nil
-                    }
-                    let embPtr = embedsArray.dataPointer.assumingMemoryBound(to: Float.self)
-                    let maskPtr = maskArray.dataPointer.assumingMemoryBound(to: Int32.self)
-                    let posPtr = posArray.dataPointer.assumingMemoryBound(to: Int32.self)
-                    let rowStrideEmb = seqLen * embTable.dim
-                    for b in 0..<8 {
-                        let it = slice[b]
-                        embTable.fillEmbeddings(tokenIds: it.inputIds, into: embPtr.advanced(by: b * rowStrideEmb))
-                        let rowBase = b * seqLen
-                        for i in 0..<seqLen { maskPtr[rowBase + i] = it.attentionMask[i] }
-                        fillXLMRPositionIds(inputIds: it.inputIds, padId: it.padId, into: posPtr.advanced(by: rowBase))
-                    }
-                    guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-                        "inputs_embeds": MLFeatureValue(multiArray: embedsArray),
-                        "attention_mask": MLFeatureValue(multiArray: maskArray),
-                        "position_ids": MLFeatureValue(multiArray: posArray)
-                    ]),
-                          let out = try? m.prediction(from: provider),
-                          let outArr = out.featureValue(for: "embedding")?.multiArrayValue,
-                          outArr.count >= 8 * Self.dimension else {
-                        return nil
-                    }
-                    var batchVecs: [[Float]?] = []
-                    batchVecs.reserveCapacity(8)
-                    if outArr.dataType == .float32 {
-                        let ptr = outArr.dataPointer.assumingMemoryBound(to: Float.self)
-                        for b in 0..<8 {
-                            let base = b * Self.dimension
-                            var v = [Float](repeating: 0, count: Self.dimension)
-                            for d in 0..<Self.dimension { v[d] = ptr[base + d] }
-                            batchVecs.append(OnDeviceEmbedder.normalize(v))
-                        }
-                    } else {
-                        for b in 0..<8 {
-                            let base = b * Self.dimension
-                            var v = [Float](repeating: 0, count: Self.dimension)
-                            for d in 0..<Self.dimension { v[d] = outArr[base + d].floatValue }
-                            batchVecs.append(OnDeviceEmbedder.normalize(v))
-                        }
-                    }
-                    return batchVecs
-                }
-            }
-
-            // Build work units (batch-of-8 chunks where supported, remainder single items).
-            enum WorkUnit {
-                case batch8(seqLen: Int, items: [EncodedItem])
-                case single(EncodedItem)
-            }
-            var units: [WorkUnit] = []
-            for (seqLen, items) in itemsByBucket {
-                var cursor = 0
-                if embTable != nil && supportedBatch8Buckets.contains(seqLen) {
-                    while cursor + 8 <= items.count {
-                        units.append(.batch8(seqLen: seqLen, items: Array(items[cursor..<(cursor + 8)])))
-                        cursor += 8
-                    }
-                }
-                while cursor < items.count {
-                    units.append(.single(items[cursor]))
-                    cursor += 1
-                }
-            }
+            // One work unit per passage. The model only accepts static batch 1 (see export script).
+            var units: [EncodedItem] = []
+            for (_, items) in itemsByBucket { units.append(contentsOf: items) }
 
             // Use 2 concurrent CoreML workers on large bulk indexing batches (>= 16 texts) on multi-core Macs.
             if units.count >= 2 && texts.count >= 16,
@@ -525,8 +447,8 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                 }
                 final class ModelBox: @unchecked Sendable {
                     let workers: [MLModel]
-                    let units: [WorkUnit]
-                    init(_ w: [MLModel], _ u: [WorkUnit]) { self.workers = w; self.units = u }
+                    let units: [EncodedItem]
+                    init(_ w: [MLModel], _ u: [EncodedItem]) { self.workers = w; self.units = u }
                 }
                 let rBox = ResultBox(results)
                 let mBox = ModelBox(workers, units)
@@ -534,44 +456,18 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                     let m = mBox.workers[wIdx]
                     var uIdx = wIdx
                     while uIdx < mBox.units.count {
-                        switch mBox.units[uIdx] {
-                        case .batch8(let seqLen, let slice):
-                            if let vecs = runBatch8(slice, seqLen: seqLen, using: m) {
-                                rBox.lock.lock()
-                                for (k, it) in slice.enumerated() { rBox.results[it.index] = vecs[k] }
-                                rBox.lock.unlock()
-                            } else {
-                                for it in slice {
-                                    let v = runSingleItem(it, using: m)
-                                    rBox.lock.lock()
-                                    rBox.results[it.index] = v
-                                    rBox.lock.unlock()
-                                }
-                            }
-                        case .single(let it):
-                            let v = runSingleItem(it, using: m)
-                            rBox.lock.lock()
-                            rBox.results[it.index] = v
-                            rBox.lock.unlock()
-                        }
+                        let it = mBox.units[uIdx]
+                        let v = runSingleItem(it, using: m)
+                        rBox.lock.lock()
+                        rBox.results[it.index] = v
+                        rBox.lock.unlock()
                         uIdx += 2
                     }
                 }
                 return rBox.results
             }
 
-            for unit in units {
-                switch unit {
-                case .batch8(let seqLen, let slice):
-                    if let vecs = runBatch8(slice, seqLen: seqLen, using: model) {
-                        for (k, it) in slice.enumerated() { results[it.index] = vecs[k] }
-                    } else {
-                        for it in slice { results[it.index] = runSingleItem(it, using: model) }
-                    }
-                case .single(let it):
-                    results[it.index] = runSingleItem(it, using: model)
-                }
-            }
+            for it in units { results[it.index] = runSingleItem(it, using: model) }
             return results
         }
     }
@@ -635,13 +531,13 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
 
         switch tokenizer {
         case .sentencePiece(let spm):
-            let enc = spm.encodeSingle(inputText, bucketLengths: [24, 48, 96, 160, 256])
+            let enc = spm.encodeSingle(inputText, bucketLengths: [32, 64, 128, 192, 256])
             inputIds = enc.inputIds
             attentionMask = enc.attentionMask
             seqLen = enc.sequenceLength
             padId = spm.padId
         case .wordPiece(let wp):
-            let enc = wp.encodeSingle(inputText, bucketLengths: [24, 48, 96, 160, 256])
+            let enc = wp.encodeSingle(inputText, bucketLengths: [32, 64, 128, 192, 256])
             inputIds = enc.inputIds
             attentionMask = enc.attentionMask
             seqLen = enc.sequenceLength

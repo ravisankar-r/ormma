@@ -3,13 +3,13 @@
 import Foundation
 
 public enum BundledModelIntegrity {
-    public static let bundleDigestShort = "158bfe922bf31790"
+    public static let bundleDigestShort = "6ebe6685b38c7c05"
     public static let expectedFileSHA256: [String: String] = [
         "OrmmaBiEncoder.emb4": "4f48306d915338e9caa2977d3e78b71d1152de66422379f4ed74f40e1e19a47c",
-        "OrmmaBiEncoder.mlmodelc/analytics/coremldata.bin": "84ed5310b02a93f274123758bdd932449255e0e26975eeb632fae78cc7369edf",
-        "OrmmaBiEncoder.mlmodelc/coremldata.bin": "2e38e2b28528e48eec1db16e05a520dab9c60b1d3bfa25f1e980313516de4798",
-        "OrmmaBiEncoder.mlmodelc/metadata.json": "ae81bee35e596ae094a24405f584de96f96fe7828319a6d14268dbb8d413a788",
-        "OrmmaBiEncoder.mlmodelc/model.mil": "76897667adbe36335d8b6ca7f70b5cde9f3993c71bec4388fa8fec32e6ae810f",
+        "OrmmaBiEncoder.mlmodelc/analytics/coremldata.bin": "540d09b479dc1a929c35d5b60ad6f1dc879c05b71b7cda6ef7606c1335a7f8e2",
+        "OrmmaBiEncoder.mlmodelc/coremldata.bin": "193527850dc4918c6b1832d40b0ac00b80adafe44b227e700d22b708cccd7086",
+        "OrmmaBiEncoder.mlmodelc/metadata.json": "d3546242fc5b952791304f5236bc4278cf3c432333c583185c76931dad5c4cee",
+        "OrmmaBiEncoder.mlmodelc/model.mil": "763a21a871e5efb2762bb2135a0a94c228c6e1bae60f376f47e91bdc5263624d",
         "OrmmaBiEncoder.mlmodelc/weights/weight.bin": "ecb34ea875f398bf6acde295c9f554c5b58c3067e465356998e4eaebf5100009",
         "OrmmaQAReader.emb4": "ff79fcfb567fdb5977fbc5d26e9105175fb23fe7f1de18bf3dd276f6e1f9e9b5",
         "OrmmaQAReader.mlmodelc/analytics/coremldata.bin": "b7155f06fa5b2a860a440403d32f95cca114e7f4a5368799c6040fa318fe4393",

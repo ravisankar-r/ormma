@@ -13,7 +13,8 @@ let package = Package(
         .executable(name: "Ormma", targets: ["OrmmaApp"]),
         .executable(name: "ormma-mcp", targets: ["OrmmaMCP"]),
         .executable(name: "OrmmaParser", targets: ["OrmmaParser"]),
-        .executable(name: "ormma-eval", targets: ["OrmmaEval"])
+        .executable(name: "ormma-eval", targets: ["OrmmaEval"]),
+        .executable(name: "ormma-stress", targets: ["OrmmaStress"])
     ],
     targets: [
         .target(
@@ -76,6 +77,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "OrmmaEval",
+            dependencies: ["OrmmaCore"]
+        ),
+        .executableTarget(
+            name: "OrmmaStress",
             dependencies: ["OrmmaCore"]
         ),
         .testTarget(

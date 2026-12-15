@@ -11,18 +11,13 @@
     "multilingual": true,
     "quantization": "int8_weights_emb4",
     "enumerated_lengths": [
-      24,
-      48,
-      96,
-      160,
+      32,
+      64,
+      128,
+      192,
       256
     ],
-    "batch_lengths": [
-      48,
-      96,
-      160
-    ],
-    "model_size_mb": 20.92,
+    "model_size_mb": 20.79,
     "embeddings_size_mb": 51.51
   },
   "qa_reader": {

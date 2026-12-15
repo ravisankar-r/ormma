@@ -244,12 +244,11 @@ def export_bi_encoder(out_dir: Path):
     with torch.no_grad():
         traced = torch.jit.trace(body, (sample_emb, sample_mask, sample_pos))
 
-    shapes = [
-        (1, 24), (1, 48), (1, 96), (1, 160), (1, 256),
-        (8, 48), (8, 96), (8, 160),
-    ]
-    s_emb = ct.EnumeratedShapes([[b, l, 384] for (b, l) in shapes], default=[1, 96, 384])
-    s_id = ct.EnumeratedShapes([[b, l] for (b, l) in shapes], default=[1, 96])
+    # Batch dimension MUST stay a static 1: enumerating [8, L] shapes made Core ML emit a fully dynamic
+    # [?, ?] graph that crashes (SIGILL/SIGSEGV/NSException) in BNNS on Intel Macs.
+    buckets = [32, 64, 128, 192, 256]
+    s_emb = ct.EnumeratedShapes([[1, b, 384] for b in buckets], default=[1, 128, 384])
+    s_id = ct.EnumeratedShapes([[1, b] for b in buckets], default=[1, 128])
     mlmodel = ct.convert(
         traced,
         convert_to="mlprogram",
@@ -278,7 +277,7 @@ def export_bi_encoder(out_dir: Path):
         "query: What is the monthly membership fee?",
         "passage: Die monatliche Gebühr beträgt 145 EUR und wird zum Monatsanfang abgebucht.",
     ]:
-        enc = tokenizer(txt, padding="max_length", truncation=True, max_length=48, return_tensors="pt")
+        enc = tokenizer(txt, padding="max_length", truncation=True, max_length=64, return_tensors="pt")
         with torch.no_grad():
             h = base_model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).last_hidden_state
             m = enc["attention_mask"].unsqueeze(-1).float()
@@ -518,8 +517,7 @@ def main():
             "dimension": 384,
             "multilingual": True,
             "quantization": "int8_weights_emb4",
-            "enumerated_lengths": [24, 48, 96, 160, 256],
-            "batch_lengths": [48, 96, 160],
+            "enumerated_lengths": [32, 64, 128, 192, 256],
             "model_size_mb": dir_size_mb(OUT_DIR / "OrmmaBiEncoder.mlmodelc"),
             "embeddings_size_mb": dir_size_mb(OUT_DIR / "OrmmaBiEncoder.emb4"),
         },
