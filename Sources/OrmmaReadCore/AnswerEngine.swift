@@ -1260,7 +1260,7 @@ public struct AnswerEngine: Sendable {
             // Hard check 3 (1f): explicit year, quarter, fiscal year, or version asked in a single-subject question
             // MUST match the passage (prevents near-miss answers from a different year/version/period).
             if requireAllEntities && !strictPeriodVersionAnchors.isEmpty {
-                let dateLabel = Self.extractDocumentDate(for: chunk)?.label.lowercased() ?? ""
+                let dateLabel = Self.extractDocumentDate(for: chunk, explicitOnly: true)?.label.lowercased() ?? ""
                 let periodSearchable = dateLabel.isEmpty ? fullSearchable : "\(fullSearchable) \(dateLabel)"
                 let periodMatches = strictPeriodVersionAnchors.allSatisfy { anchor in
                     periodSearchable.contains(anchor)
@@ -1826,7 +1826,7 @@ public struct AnswerEngine: Sendable {
 
     // MARK: - P7 Recency & Conflict Resolution
 
-    private static func extractDocumentDate(for chunk: ChunkRecord) -> (date: Date, label: String)? {
+    private static func extractDocumentDate(for chunk: ChunkRecord, explicitOnly: Bool = false) -> (date: Date, label: String)? {
         let isoFormatter = DateFormatter()
         isoFormatter.locale = Locale(identifier: "en_US_POSIX")
         isoFormatter.timeZone = TimeZone(secondsFromGMT: 0)
@@ -1869,8 +1869,9 @@ public struct AnswerEngine: Sendable {
             }
         }
 
-        // 3. Fallback to indexed documentDate if present
-        if let d = chunk.documentDate {
+        // 3. Fallback to indexed documentDate if present. This is usually the file's modification time,
+        // which says nothing about the period the content describes, so period matching skips it.
+        if !explicitOnly, let d = chunk.documentDate {
             return (d, isoFormatter.string(from: d))
         }
         return nil
