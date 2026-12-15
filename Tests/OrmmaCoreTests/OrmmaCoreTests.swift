@@ -2535,6 +2535,77 @@ final class OrmmaCoreTests: XCTestCase {
         XCTAssertFalse(CoreMLModelLocator.verifyIntegrity(prefixes: ["spm_vocab.bin"], in: tmp))
     }
 
+    /// Answer quality: value kind, subject and period must match the question; otherwise refuse or show passages.
+    func testAnswerValueKindSubjectAndPeriodChecks() async throws {
+        let dir = tempDir.appendingPathComponent("AnswerQuality", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try """
+        # Harbour Cafe Operations
+
+        Opening hours: the cafe opens at 7:30 on weekdays and closes at 16:00.
+        Head baker: Marguerite Olsen joined the team in 2019 and runs the morning shift.
+        The espresso machine is a Strada two-group model and is descaled every fortnight.
+        """.write(to: dir.appendingPathComponent("cafe.md"), atomically: true, encoding: .utf8)
+        try """
+        # Orchard Co-op Annual Report 2022
+
+        Apple harvest 2022: 41 tonnes picked across the season.
+        Membership fee in 2022 was 35 euros per household.
+        Board chair: Teodor Brandt served as chair during 2022.
+        """.write(to: dir.appendingPathComponent("orchard-2022.md"), atomically: true, encoding: .utf8)
+        _ = try await indexer.addAndIndexFolder(at: dir)
+
+        // Must answer: right kind of value, right subject, right period.
+        let hours = try await answerEngine.ask(question: "What time does the cafe open on weekdays?", saveToHistory: false)
+        XCTAssertEqual(hours.status, .answered)
+        XCTAssertTrue(hours.answerText.contains("7:30"), hours.answerText)
+
+        let harvest = try await answerEngine.ask(question: "How many tonnes of apples did the co-op pick in 2022?", saveToHistory: false)
+        XCTAssertEqual(harvest.status, .answered)
+        XCTAssertTrue(harvest.answerText.contains("41"), harvest.answerText)
+
+        let fee = try await answerEngine.ask(question: "What was the membership fee in 2022?", saveToHistory: false)
+        XCTAssertEqual(fee.status, .answered)
+        XCTAssertTrue(fee.answerText.contains("35"), fee.answerText)
+
+        // Must refuse: the report is about a different period.
+        let otherYear = try await answerEngine.ask(question: "How many tonnes of apples did the co-op pick in 2024?", saveToHistory: false)
+        XCTAssertNotEqual(otherYear.status, .answered, "2022 harvest must not answer a 2024 question: \(otherYear.answerText)")
+
+        // Must refuse: the passage never gives that kind of value for the asked subject.
+        let price = try await answerEngine.ask(question: "How much does the espresso machine cost?", saveToHistory: false)
+        XCTAssertNotEqual(price.status, .answered, "No amount exists for the machine: \(price.answerText)")
+
+        // Must refuse: a different person than the one named.
+        let otherPerson = try await answerEngine.ask(question: "When did Henrik Voss join the cafe team?", saveToHistory: false)
+        XCTAssertNotEqual(otherPerson.status, .answered, "Another person's join year must not be returned: \(otherPerson.answerText)")
+    }
+
+    /// Two undated documents give different values for the same question with equal support: show passages, not one pick.
+    func testNoClearlyBestValueShowsPassagesInsteadOfAnAnswer() async throws {
+        let dir = tempDir.appendingPathComponent("AmbiguousValue", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try "Kelp Ferry timetable\n\nThe ferry crossing to the island costs 18 euros per adult.\n"
+            .write(to: dir.appendingPathComponent("ferry-a.txt"), atomically: true, encoding: .utf8)
+        try "Kelp Ferry price sheet\n\nThe ferry crossing to the island costs 24 euros per adult.\n"
+            .write(to: dir.appendingPathComponent("ferry-b.txt"), atomically: true, encoding: .utf8)
+        try "Greenhouse notes\n\nThe tomato house is heated to 21 degrees overnight.\n"
+            .write(to: dir.appendingPathComponent("greenhouse.txt"), atomically: true, encoding: .utf8)
+        _ = try await indexer.addAndIndexFolder(at: dir)
+
+        let ferry = try await answerEngine.ask(question: "How much does the ferry crossing to the island cost?", saveToHistory: false)
+        if ferry.status == .answered {
+            // If it answers, it must not silently pick one of two conflicting figures.
+            let figures = ["18", "24"].filter { ferry.answerText.contains($0) }
+            XCTAssertEqual(figures.count, 2, "Answered with one of two conflicting prices: \(ferry.answerText)")
+        }
+
+        // A unique value in a single document still answers.
+        let heat = try await answerEngine.ask(question: "What temperature is the tomato house heated to overnight?", saveToHistory: false)
+        XCTAssertEqual(heat.status, .answered)
+        XCTAssertTrue(heat.answerText.contains("21"), heat.answerText)
+    }
+
     func testPeriodAnchorsMatchWholeTokens() {
         // Version
         XCTAssertTrue(AnswerEngine.containsAsWholeToken("released in v2 last week", anchor: "v2"))

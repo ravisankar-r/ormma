@@ -1259,12 +1259,16 @@ public struct AnswerEngine: Sendable {
 
             // Hard check 3 (1f): explicit year, quarter, fiscal year, or version asked in a single-subject question
             // MUST match the passage (prevents near-miss answers from a different year/version/period).
-            if requireAllEntities && !strictPeriodVersionAnchors.isEmpty {
+            // Applies to multi-subject questions too: there a passage only needs to cover one of the asked periods.
+            if !strictPeriodVersionAnchors.isEmpty {
                 let dateLabel = Self.extractDocumentDate(for: chunk, explicitOnly: true)?.label.lowercased() ?? ""
                 let periodSearchable = dateLabel.isEmpty ? fullSearchable : "\(fullSearchable) \(dateLabel)"
-                let periodMatches = strictPeriodVersionAnchors.allSatisfy { anchor in
+                let anchorMatches: (String) -> Bool = { anchor in
                     Self.containsAsWholeToken(periodSearchable, anchor: anchor)
                 }
+                let periodMatches = analyzed.isMultiSubject
+                    ? strictPeriodVersionAnchors.contains(where: anchorMatches)
+                    : strictPeriodVersionAnchors.allSatisfy(anchorMatches)
                 if !periodMatches {
                     continue
                 }
@@ -1514,6 +1518,9 @@ public struct AnswerEngine: Sendable {
 
             // Soft expected-shape calibration evaluated on the EXTRACTED SPAN first, then enclosing quote (1a, 1d).
             var effectiveMargin = chosenSpanMargin
+            // 1a: neither the span nor its enclosing sentence holds a value of the kind asked for
+            // (date, amount, count). Such a span is a neighbouring or different attribute: never answer with it.
+            var lacksAskedValueKind = false
             let spanAndQuote = "\(chosenSpanText) \(verbatimQuote)"
             switch analyzed.expectedShape {
             case .monetaryAmount:
@@ -1523,8 +1530,10 @@ public struct AnswerEngine: Sendable {
                     effectiveMargin += 0.3
                 } else if chosenSpanText.rangeOfCharacter(from: .decimalDigits) == nil {
                     effectiveMargin -= 4.2
+                    lacksAskedValueKind = true
                 } else {
                     effectiveMargin -= 1.2
+                    lacksAskedValueKind = true
                 }
             case .temporal:
                 if containsTemporalExpression(in: chosenSpanText) {
@@ -1533,6 +1542,7 @@ public struct AnswerEngine: Sendable {
                     effectiveMargin += 0.2
                 } else {
                     effectiveMargin -= 2.4
+                    lacksAskedValueKind = true
                 }
             case .quantityOrAmount:
                 if containsQuantityOrAmount(in: chosenSpanText) {
@@ -1541,6 +1551,7 @@ public struct AnswerEngine: Sendable {
                     effectiveMargin += 0.2
                 } else {
                     effectiveMargin -= 1.8
+                    lacksAskedValueKind = true
                 }
             case .person, .reason, .general:
                 break
@@ -1571,6 +1582,17 @@ public struct AnswerEngine: Sendable {
                 containsTermOrStem($0, inFolded: fullSearchable, tokens: fullTokens, stems: fullStems)
             }
 
+            // 1a: how many of the question's subject terms the answer sentence itself carries (not just its passage).
+            // Separates a sentence about the asked item from a neighbouring sentence about something else.
+            let quoteTerms = concreteQueryTerms.union(allEntitiesSet)
+            var quoteCoverage = 0.0
+            if !quoteTerms.isEmpty {
+                let qFolded = IndexCryptoStore.foldToken(verbatimQuote)
+                let qTokens = Set(TextTokenizer.allTokens(from: qFolded))
+                let qStems = Set(qTokens.map { TextTokenizer.stem($0) })
+                let inQuote = quoteTerms.filter { containsTermStemOrMorph($0, inFolded: qFolded, tokens: qTokens, stems: qStems) }.count
+                quoteCoverage = Double(inQuote) / Double(quoteTerms.count)
+            }
             let concreteCoverage = concreteQueryTerms.isEmpty
                 ? 0.0
                 : (Double(matchedConcrete) / Double(concreteQueryTerms.count))
@@ -1581,11 +1603,12 @@ public struct AnswerEngine: Sendable {
             let strongDirectEvidence = isMultilingualQA && !wasNarrowedByScope
                 && concreteCoverage >= 0.65 && hit.combinedScore >= 0.70
             let minMargin = strongDirectEvidence ? -1.4 : (isMultilingualQA ? 0.5 : (analyzed.language == .english ? 0.5 : 1.0))
-            if effectiveMargin >= minMargin && !chosenSpanText.isEmpty {
+            if effectiveMargin >= minMargin && !chosenSpanText.isEmpty && !lacksAskedValueKind {
                 let rankScore = effectiveMargin
                     + (0.85 * hit.combinedScore)
                     + (Double(matchedEntities.count) * 0.35)
                     + (concreteCoverage * 2.5)
+                    + (quoteCoverage * 1.5)
                 accepted.append(QACandidate(
                     hit: hit,
                     scopedText: effectiveScope,
@@ -1623,6 +1646,22 @@ public struct AnswerEngine: Sendable {
 
         // On single-subject queries, drop weak runner-up citations far below the top QA margin
         // (keeps close secondary confirmations and recency-conflict candidates within 2.5 logits).
+        // 1a: two different documents give two different values of the kind asked for, with nearly equal support,
+        // and no document dates to prefer one: nothing is clearly best, so show the passages instead of picking one.
+        if !analyzed.isMultiSubject, sorted.count >= 2,
+           analyzed.expectedShape != .general, analyzed.expectedShape != .reason, analyzed.expectedShape != .person {
+            let a = sorted[0]
+            if let b = sorted.dropFirst().first(where: { $0.hit.chunk.documentId != a.hit.chunk.documentId }),
+               a.adjustedScore - b.adjustedScore < 1.0,
+               Self.normalizeWS(a.spanText).lowercased() != Self.normalizeWS(b.spanText).lowercased(),
+               Self.extractDocumentDate(for: a.hit.chunk) == nil || Self.extractDocumentDate(for: b.hit.chunk) == nil {
+                return GroundingOutcome(
+                    directCandidates: [],
+                    relevantPassages: sorted.map { ($0.hit, $0.scopedText) }
+                )
+            }
+        }
+
         let finalRanked: [QACandidate]
         if !analyzed.isMultiSubject, let top = sorted.first {
             finalRanked = sorted.filter { $0.margin >= top.margin - 2.5 && $0.adjustedScore >= top.adjustedScore - 2.5 }
