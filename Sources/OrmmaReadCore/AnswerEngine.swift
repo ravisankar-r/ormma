@@ -1577,7 +1577,7 @@ public struct AnswerEngine: Sendable {
             // Single learned answer-presence threshold (SQuAD 2.0 margin = spanScore - nullScore).
             // XLM-R SQuAD2 is slightly conservative around 0 on written numbers & longer answer clauses;
             // when a non-narrowed passage has strong direct concrete-term overlap + strong retrieval,
-            // allow calibrated slightly-negative margins (>= -0.8) while keeping >= 0.5 otherwise.
+            // allow calibrated slightly-negative margins (>= -1.4) while keeping >= 0.5 otherwise.
             let strongDirectEvidence = isMultilingualQA && !wasNarrowedByScope
                 && concreteCoverage >= 0.65 && hit.combinedScore >= 0.70
             let minMargin = strongDirectEvidence ? -1.4 : (isMultilingualQA ? 0.5 : (analyzed.language == .english ? 0.5 : 1.0))
