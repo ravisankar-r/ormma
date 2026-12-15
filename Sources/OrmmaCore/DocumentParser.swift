@@ -79,11 +79,12 @@ public enum XPCParseOutcome: Sendable {
 }
 
 public enum DocumentParser {
-    public static let parserVersion = "6"
-    public static let chunkerVersion = "6"
-    public static let maxExtractedCharacters = 5_000_000
-    public static let maxPassagesPerFile = 5_000
-    public static let maxParseDurationSeconds: TimeInterval = 30.0
+    public static let parserVersion = "7"
+    public static let chunkerVersion = "7"
+    public static let maxExtractedCharacters = 1_500_000
+    public static let maxPassagesPerFile = 1_200
+    /// Hard per-file parse wall-clock budget (leaves ample headroom inside SPEC-07's 30 s total per-file ceiling).
+    public static let maxParseDurationSeconds: TimeInterval = 18.0
     public static let maxArchiveUncompressedBytes: UInt64 = 25 * 1024 * 1024
     private static let maxChunkWords = 180
     private static let overlapWords = 30
@@ -193,15 +194,55 @@ public enum DocumentParser {
             rawData = data
         }
 
-        return parseInMemory(
-            url: url,
-            ext: ext,
-            rawData: rawData,
-            modifiedAt: modifiedAt,
-            fileSize: fileSize,
-            embedder: embedder,
-            computeEmbeddings: computeEmbeddings
-        )
+        // Enforce hard per-file wall-clock watchdog even when running in-process outside Ormma.app XPC (SPEC-07).
+        let inProcessTimeout = maxParseDurationSeconds + 4.0
+        return await withCheckedContinuation { continuation in
+            final class OnceResume: @unchecked Sendable {
+                private let lock = NSLock()
+                private var done = false
+                private var timer: DispatchWorkItem?
+                private let cont: CheckedContinuation<ParseOutcome, Never>
+                init(_ c: CheckedContinuation<ParseOutcome, Never>) { self.cont = c }
+                func attachTimer(_ t: DispatchWorkItem) {
+                    lock.lock()
+                    self.timer = t
+                    lock.unlock()
+                }
+                func resume(_ outcome: ParseOutcome) {
+                    lock.lock()
+                    guard !done else {
+                        lock.unlock()
+                        return
+                    }
+                    done = true
+                    let t = timer
+                    timer = nil
+                    lock.unlock()
+                    t?.cancel()
+                    cont.resume(returning: outcome)
+                }
+            }
+            let once = OnceResume(continuation)
+            let timer = DispatchWorkItem {
+                once.resume(.skipped(status: .failed, reason: "Parser timed out after per-file limit"))
+            }
+            once.attachTimer(timer)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + inProcessTimeout, execute: timer)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let outcome = autoreleasepool {
+                    parseInMemory(
+                        url: url,
+                        ext: ext,
+                        rawData: rawData,
+                        modifiedAt: modifiedAt,
+                        fileSize: fileSize,
+                        embedder: embedder,
+                        computeEmbeddings: computeEmbeddings
+                    )
+                }
+                once.resume(outcome)
+            }
+        }
     }
 
     private static func parseInMemory(
@@ -234,12 +275,16 @@ public enum DocumentParser {
             guard !isLikelyBinaryData(rawData) else {
                 return .skipped(status: .skippedBinary, reason: "Binary data inside text file")
             }
-            guard let text = decodeText(rawData) else {
+            let cappedData = rawData.count > (maxExtractedCharacters * 2)
+                ? rawData.prefix(maxExtractedCharacters * 2)
+                : rawData
+            let wasPreTruncated = rawData.count > cappedData.count
+            guard let text = decodeText(Data(cappedData)) else {
                 return .skipped(status: .skippedBinary, reason: "Could not decode text encoding")
             }
             if let result = parseMarkdownOrText(
                 url: url, text: text, defaultTitle: defaultTitle, hash: hash,
-                modifiedAt: modifiedAt, fileSize: fileSize, embed: embedFn
+                modifiedAt: modifiedAt, fileSize: fileSize, preTruncated: wasPreTruncated, embed: embedFn
             ) {
                 return .parsed(result)
             }
@@ -331,9 +376,15 @@ public enum DocumentParser {
         hash: String,
         modifiedAt: Date,
         fileSize: Int64,
+        preTruncated: Bool = false,
         embed: (String) -> [Float]
     ) -> ParsedFileResult? {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let deadline = Date().addingTimeInterval(maxParseDurationSeconds)
+        let boundedInput = text.count > maxExtractedCharacters
+            ? String(text.prefix(maxExtractedCharacters))
+            : text
+        var truncated = preTruncated || text.count > maxExtractedCharacters
+        let normalized = boundedInput.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -438,6 +489,10 @@ public enum DocumentParser {
         var chunks: [ParsedChunkInput] = []
         var chunkIdx = 0
         for section in sections {
+            if chunks.count >= maxPassagesPerFile || Date() > deadline {
+                truncated = true
+                break
+            }
             let subChunks = splitSectionByWords(
                 text: section.text,
                 startLine: section.startLine,
@@ -447,6 +502,10 @@ public enum DocumentParser {
                 overlap: overlapWords
             )
             for sub in subChunks {
+                if chunks.count >= maxPassagesPerFile || Date() > deadline {
+                    truncated = true
+                    break
+                }
                 let locator: String
                 if let h = sub.heading, !h.isEmpty {
                     let leafHeading = h.components(separatedBy: " › ").last ?? h
@@ -479,11 +538,10 @@ public enum DocumentParser {
         }
 
         guard !chunks.isEmpty else { return nil }
-        let cappedChunks = Array(chunks.prefix(maxPassagesPerFile))
+        let cappedChunks = chunks
         let cappedFullText = normalized.count > maxExtractedCharacters
             ? String(normalized.prefix(maxExtractedCharacters))
             : normalized
-        let truncated = chunks.count > maxPassagesPerFile || normalized.count > maxExtractedCharacters
         let doc = ParsedDocumentInput(
             path: url.standardizedFileURL.path,
             title: title,
@@ -568,88 +626,90 @@ public enum DocumentParser {
                 break
             }
 
-            var pageRef: PDFPage?
-            var rawPageText: String?
-            var pageErr: NSString?
-            let pageOK = OrmmaObjCTry({
-                if let p = pdf.page(at: pageIndex) {
-                    pageRef = p
-                    rawPageText = extractVisiblePDFPageText(p)
-                }
-            }, &pageErr)
-            if !pageOK { continue }
-            guard let page = pageRef else { continue }
+            autoreleasepool {
+                var pageRef: PDFPage?
+                var rawPageText: String?
+                var pageErr: NSString?
+                let pageOK = OrmmaObjCTry({
+                    if let p = pdf.page(at: pageIndex) {
+                        pageRef = p
+                        rawPageText = extractVisiblePDFPageText(p)
+                    }
+                }, &pageErr)
+                if !pageOK { return }
+                guard let page = pageRef else { return }
 
-            var cleaned = cleanWhitespace(normalizePDFText(rawPageText ?? ""))
-            if shouldFallbackToPDFOCR(cleaned) && ocrPagesAttempted < maxOCRPages {
-                ocrPagesAttempted += 1
-                var ocrOut: String?
-                var ocrErr: NSString?
-                if OrmmaObjCTry({ ocrOut = ocrPDFPage(page) }, &ocrErr), let ocrOut {
-                    let ocrCleaned = cleanWhitespace(normalizePDFText(ocrOut))
-                    if alphanumericCount(in: ocrCleaned) > alphanumericCount(in: cleaned) + 12 || isGarbledPDFText(cleaned) {
-                        cleaned = ocrCleaned
+                var cleaned = cleanWhitespace(normalizePDFText(rawPageText ?? ""))
+                if shouldFallbackToPDFOCR(cleaned) && ocrPagesAttempted < maxOCRPages && Date() < deadline {
+                    ocrPagesAttempted += 1
+                    var ocrOut: String?
+                    var ocrErr: NSString?
+                    if OrmmaObjCTry({ ocrOut = ocrPDFPage(page) }, &ocrErr), let ocrOut {
+                        let ocrCleaned = cleanWhitespace(normalizePDFText(ocrOut))
+                        if alphanumericCount(in: ocrCleaned) > alphanumericCount(in: cleaned) + 12 || isGarbledPDFText(cleaned) {
+                            cleaned = ocrCleaned
+                        }
                     }
                 }
-            }
-            guard !cleaned.isEmpty else { continue }
+                guard !cleaned.isEmpty else { return }
 
-            let remaining = maxExtractedCharacters - totalChars
-            if cleaned.count > remaining {
-                cleaned = String(cleaned.prefix(remaining))
-                wasTruncated = true
-            }
-            totalChars += cleaned.count
-
-            let pageNumber = pageIndex + 1
-            if let detected = detectPDFPageHeading(from: cleaned) {
-                activeSectionHeading = detected
-            }
-            let pageHeading = activeSectionHeading.map { "Page \(pageNumber) — \($0)" } ?? "Page \(pageNumber)"
-            fullTextParts.append("--- Page \(pageNumber) ---\n\(cleaned)")
-
-            let pageChunks = chunkPDFPageText(cleaned, maxWords: maxChunkWords, overlap: overlapWords)
-            for (subIdx, piece) in pageChunks.enumerated() {
-                if chunks.count >= maxPassagesPerFile {
+                let remaining = maxExtractedCharacters - totalChars
+                if cleaned.count > remaining {
+                    cleaned = String(cleaned.prefix(remaining))
                     wasTruncated = true
-                    break
                 }
-                let locator = pageCount > 1
-                    ? (pageChunks.count > 1 ? "Page \(pageNumber) of \(pageCount) (Part \(subIdx + 1))" : "Page \(pageNumber) of \(pageCount)")
-                    : "Page 1"
-                let chunkHeading = detectPDFPageHeading(from: piece).map { "Page \(pageNumber) — \($0)" } ?? pageHeading
-                // Bridge cross-page sentence/table continuity for embedding when previous page ended mid-thought
-                let embedBody = (subIdx == 0 && previousPageTailForBridge != nil)
-                    ? "\(previousPageTailForBridge!)\n\(piece)"
-                    : piece
-                let vector = embed(contextualEmbedInput(
-                    title: title,
-                    kind: .pdf,
-                    heading: chunkHeading,
-                    author: attrAuthor,
-                    extraMeta: nil,
-                    text: embedBody
-                ))
-                chunks.append(ParsedChunkInput(
-                    chunkIndex: chunkIdx,
-                    text: piece,
-                    locator: locator,
-                    pageNumber: pageNumber,
-                    charOffset: 0,
-                    charLength: piece.count,
-                    heading: chunkHeading,
-                    embedding: vector
-                ))
-                chunkIdx += 1
-            }
+                totalChars += cleaned.count
 
-            // Record trailing lines if this page ends mid-sentence so the next page's first chunk inherits context
-            let trimmedEnd = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let lastChar = trimmedEnd.last, !".!?:".contains(lastChar) {
-                let tailWords = trimmedEnd.split(whereSeparator: { $0.isWhitespace }).suffix(28)
-                previousPageTailForBridge = tailWords.joined(separator: " ")
-            } else {
-                previousPageTailForBridge = nil
+                let pageNumber = pageIndex + 1
+                if let detected = detectPDFPageHeading(from: cleaned) {
+                    activeSectionHeading = detected
+                }
+                let pageHeading = activeSectionHeading.map { "Page \(pageNumber) — \($0)" } ?? "Page \(pageNumber)"
+                fullTextParts.append("--- Page \(pageNumber) ---\n\(cleaned)")
+
+                let pageChunks = chunkPDFPageText(cleaned, maxWords: maxChunkWords, overlap: overlapWords)
+                for (subIdx, piece) in pageChunks.enumerated() {
+                    if chunks.count >= maxPassagesPerFile || Date() > deadline {
+                        wasTruncated = true
+                        break
+                    }
+                    let locator = pageCount > 1
+                        ? (pageChunks.count > 1 ? "Page \(pageNumber) of \(pageCount) (Part \(subIdx + 1))" : "Page \(pageNumber) of \(pageCount)")
+                        : "Page 1"
+                    let chunkHeading = detectPDFPageHeading(from: piece).map { "Page \(pageNumber) — \($0)" } ?? pageHeading
+                    // Bridge cross-page sentence/table continuity for embedding when previous page ended mid-thought
+                    let embedBody = (subIdx == 0 && previousPageTailForBridge != nil)
+                        ? "\(previousPageTailForBridge!)\n\(piece)"
+                        : piece
+                    let vector = embed(contextualEmbedInput(
+                        title: title,
+                        kind: .pdf,
+                        heading: chunkHeading,
+                        author: attrAuthor,
+                        extraMeta: nil,
+                        text: embedBody
+                    ))
+                    chunks.append(ParsedChunkInput(
+                        chunkIndex: chunkIdx,
+                        text: piece,
+                        locator: locator,
+                        pageNumber: pageNumber,
+                        charOffset: 0,
+                        charLength: piece.count,
+                        heading: chunkHeading,
+                        embedding: vector
+                    ))
+                    chunkIdx += 1
+                }
+
+                // Record trailing lines if this page ends mid-sentence so the next page's first chunk inherits context
+                let trimmedEnd = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let lastChar = trimmedEnd.last, !".!?:".contains(lastChar) {
+                    let tailWords = trimmedEnd.split(whereSeparator: { $0.isWhitespace }).suffix(28)
+                    previousPageTailForBridge = tailWords.joined(separator: " ")
+                } else {
+                    previousPageTailForBridge = nil
+                }
             }
         }
 
@@ -1494,33 +1554,49 @@ public enum DocumentParser {
         fileSize: Int64,
         embed: (String) -> [Float]
     ) -> ParsedFileResult? {
+        let deadline = Date().addingTimeInterval(maxParseDurationSeconds)
         var htmlString: String?
         var sourceURL: String?
+        var wasTruncated = false
+        let htmlByteCap = maxExtractedCharacters * 2
 
         if ext == "webarchive" {
             if let plist = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any],
                let mainResource = plist["WebMainResource"] as? [String: Any] {
                 sourceURL = mainResource["WebResourceURL"] as? String
                 if let resourceData = mainResource["WebResourceData"] as? Data {
-                    htmlString = decodeText(resourceData)
+                    let slice = resourceData.count > htmlByteCap ? Data(resourceData.prefix(htmlByteCap)) : resourceData
+                    if resourceData.count > htmlByteCap { wasTruncated = true }
+                    htmlString = decodeText(slice)
                 }
             }
         } else {
-            htmlString = decodeText(rawData)
+            let slice = rawData.count > htmlByteCap ? Data(rawData.prefix(htmlByteCap)) : rawData
+            if rawData.count > htmlByteCap { wasTruncated = true }
+            htmlString = decodeText(slice)
         }
 
         guard let html = htmlString else { return nil }
         let extractedTitle = extractHTMLTag(from: html, tag: "title") ?? defaultTitle
         let sections = extractHTMLSections(html, fallbackTitle: extractedTitle)
-        let plain = sections.map(\.text).joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !plain.isEmpty else { return nil }
+        let plainRaw = sections.map(\.text).joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plainRaw.isEmpty else { return nil }
+        let plain = plainRaw.count > maxExtractedCharacters ? String(plainRaw.prefix(maxExtractedCharacters)) : plainRaw
+        if plainRaw.count > maxExtractedCharacters { wasTruncated = true }
 
         var chunks: [ParsedChunkInput] = []
         var chunkIdx = 0
         for section in sections {
+            if chunks.count >= maxPassagesPerFile || Date() > deadline {
+                wasTruncated = true
+                break
+            }
             let pieces = chunkPlainText(section.text, maxWords: maxChunkWords, overlap: overlapWords)
             for (subIdx, piece) in pieces.enumerated() {
-                if chunks.count >= maxPassagesPerFile { break }
+                if chunks.count >= maxPassagesPerFile || Date() > deadline {
+                    wasTruncated = true
+                    break
+                }
                 let secHeading = section.heading ?? extractedTitle
                 let locator: String
                 if let h = section.heading, !h.isEmpty {
@@ -1560,7 +1636,7 @@ public enum DocumentParser {
             sourceURL: sourceURL,
             fullText: plain
         )
-        return ParsedFileResult(document: doc, chunks: chunks)
+        return ParsedFileResult(document: doc, chunks: chunks, wasTruncated: wasTruncated)
     }
 
     // MARK: - Emails (.eml & Apple Mail .emlx)

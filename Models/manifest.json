@@ -11,22 +11,35 @@
     "multilingual": true,
     "quantization": "int8_weights_emb4",
     "enumerated_lengths": [
-      32,
-      64,
-      128,
-      192,
+      24,
+      48,
+      96,
+      160,
       256
     ],
-    "model_size_mb": 20.79,
+    "batch_lengths": [
+      48,
+      96,
+      160
+    ],
+    "model_size_mb": 20.92,
     "embeddings_size_mb": 51.51
   },
   "qa_reader": {
-    "source": "deepset/minilm-uncased-squad2",
+    "source": "deepset/xlm-roberta-base-squad2",
     "file": "OrmmaQAReader.mlmodelc",
-    "vocab_file": "qa_vocab.txt",
-    "quantization": "int8_weights",
-    "model_size_mb": 32.04
+    "embeddings_file": "OrmmaQAReader.emb4",
+    "vocab_file": "spm_vocab.bin",
+    "multilingual": true,
+    "quantization": "int8_weights_emb4",
+    "enumerated_lengths": [
+      96,
+      160,
+      256
+    ],
+    "model_size_mb": 81.93,
+    "embeddings_size_mb": 103.0
   },
-  "total_size_mb": 110.84,
+  "total_size_mb": 263.63,
   "sha256_files": 13
 }

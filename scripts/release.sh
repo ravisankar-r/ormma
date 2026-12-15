@@ -37,7 +37,7 @@ REQUIRED_MODEL_FILES=(
     OrmmaBiEncoder.mlmodelc
     OrmmaBiEncoder.emb4
     OrmmaQAReader.mlmodelc
-    qa_vocab.txt
+    OrmmaQAReader.emb4
     spm_vocab.bin
     manifest.json
 )

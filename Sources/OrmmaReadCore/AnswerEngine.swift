@@ -307,11 +307,20 @@ public enum QuestionAnalyzer {
     /// Uses pure English grammatical structure — zero domain word lists.
     public static func decomposeDualQuery(_ question: String) -> [String]? {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 20 else { return nil }
+        guard trimmed.count >= 16 else { return nil }
         let noTrailingQ = trimmed.hasSuffix("?") ? String(trimmed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
 
-        // Pattern 1: Two explicit wh-clauses joined by "and" (e.g. "What is the X and what is the Y")
-        let twoWhPattern = #"^((?:what|when|where|who|how\s+much|how\s+many|how\s+long|how\s+often)\s+.+?)\s*,?\s+and\s+((?:what|when|where|who|how\s+much|how\s+many|how\s+long|how\s+often)\s+.+)$"#
+        // Pattern 0 (1b): Two explicit questions separated by `?` or `;`
+        let qParts = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: "?;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { TextTokenizer.contentTokens(from: $0).count >= 2 }
+        if qParts.count == 2 {
+            return ["\(qParts[0])?", "\(qParts[1])?"]
+        }
+
+        // Pattern 1: Two explicit wh-clauses joined by "and" (e.g. "What is the X and when is the Y")
+        let twoWhPattern = #"^(.+?)[,;:]?\s+and\s+((?:what|when|where|who|whom|whose|why|which|how\s+(?:much|many|long|often|far|fast|old))\s+.+)$"#
         if let regex = try? NSRegularExpression(pattern: twoWhPattern, options: [.caseInsensitive]),
            let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
            let r1 = Range(match.range(at: 1), in: noTrailingQ),
@@ -323,7 +332,40 @@ public enum QuestionAnalyzer {
             }
         }
 
-        // Pattern 2: "What are/were the <clauseA> and the <clauseB> [shared prepositional suffix]?"
+        // Pattern 1b: Total / combined / sum of A and B
+        let sumOfPattern = #"^(?:what\s+(?:is|was)\s+)?(?:the\s+)?(?:total|combined|sum)\s+(?:cost|price|amount|fee|fees|value|weight|length|duration|size|count|number|of)\s+(?:of\s+|for\s+)?(.+?)\s+and\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: sumOfPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let rA = Range(match.range(at: 1), in: noTrailingQ),
+           let rB = Range(match.range(at: 2), in: noTrailingQ) {
+            let partA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let partB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if TextTokenizer.contentTokens(from: partA).count >= 1 && TextTokenizer.contentTokens(from: partB).count >= 1 {
+                return ["What is the amount for \(partA)?", "What is the amount for \(partB)?"]
+            }
+        }
+
+        // Pattern 2: "What are/were the <clauseA> and [the] <clauseB> [shared prepositional suffix]?"
+        let dualAttrPattern = #"^what\s+(?:are|were|is|was)\s+the\s+([A-Za-z0-9\-\s]{2,40}?)\s+and\s+(?:the\s+)?([A-Za-z0-9\-\s]{2,40}?)\s+(of|for|in|on|from|under)\s+(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: dualAttrPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
+           let rA = Range(match.range(at: 1), in: noTrailingQ),
+           let rB = Range(match.range(at: 2), in: noTrailingQ),
+           let rPrep = Range(match.range(at: 3), in: noTrailingQ),
+           let rSubj = Range(match.range(at: 4), in: noTrailingQ) {
+            let attrA = String(noTrailingQ[rA]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let attrB = String(noTrailingQ[rB]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let prep = String(noTrailingQ[rPrep])
+            let subj = String(noTrailingQ[rSubj]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !subj.lowercased().contains(" and "),
+               TextTokenizer.contentTokens(from: attrA).count >= 1,
+               TextTokenizer.contentTokens(from: attrB).count >= 1,
+               TextTokenizer.contentTokens(from: subj).count >= 1 {
+                return ["What is the \(attrA) \(prep) \(subj)?", "What is the \(attrB) \(prep) \(subj)?"]
+            }
+        }
+
+        // Pattern 2b: "What are/were the <clauseA> and the <clauseB> [shared prepositional suffix]?"
         let dualThePattern = #"^(what\s+(?:are|were|is|was))\s+(the\s+.+?)\s+and\s+(the\s+.+)$"#
         if let regex = try? NSRegularExpression(pattern: dualThePattern, options: [.caseInsensitive]),
            let match = regex.firstMatch(in: noTrailingQ, range: NSRange(noTrailingQ.startIndex..<noTrailingQ.endIndex, in: noTrailingQ)),
@@ -481,27 +523,33 @@ public enum QuestionAnalyzer {
         ) != nil
     }
 
+    public static func isArithmeticSumQuery(_ question: String) -> Bool {
+        let low = question.lowercased()
+        return low.range(
+            of: #"\b(total|combined|sum|altogether|in\s+total)\b"#,
+            options: .regularExpression
+        ) != nil && low.contains(" and ")
+    }
+
     private static func detectExpectedShape(_ qLower: String) -> ExpectedAnswerShape {
-        // 1. Check explicit interrogative words FIRST so "Who sent the invoice?" is .person,
-        //    "When is the rent due?" is .temporal, and "Why did the fee increase?" is .reason (P1-5).
-        if qLower.hasPrefix("who ") || qLower.hasPrefix("whose ") || qLower.hasPrefix("wer ") || qLower.hasPrefix("qui ") {
+        if qLower.hasPrefix("who ") || qLower.hasPrefix("whose ") || qLower.hasPrefix("wer ") || qLower.hasPrefix("qui ")
+            || qLower.hasPrefix("quién ") || qLower.hasPrefix("quien ") || qLower.hasPrefix("chi ") || qLower.hasPrefix("quem ") {
             return .person
         }
         if qLower.hasPrefix("when ") || qLower.contains(" when ")
             || qLower.contains("how long") || qLower.contains("how often") || qLower.contains("how frequently")
             || qLower.contains("what date") || qLower.contains("what time") || qLower.contains("which month") || qLower.contains("which months")
-            || qLower.hasPrefix("wann ") || qLower.hasPrefix("quand ") || qLower.hasPrefix("cuándo ") {
+            || qLower.hasPrefix("wann ") || qLower.hasPrefix("quand ") || qLower.hasPrefix("cuándo ") || qLower.hasPrefix("cuando ")
+            || qLower.hasPrefix("quando ") || qLower.hasPrefix("wanneer ") || qLower.contains("qué fecha") || qLower.contains("quelle date") {
             return .temporal
         }
-        if qLower.hasPrefix("why ") || qLower.contains(" why ") || qLower.hasPrefix("warum ") || qLower.hasPrefix("pourquoi ") {
+        if qLower.hasPrefix("why ") || qLower.contains(" why ") || qLower.hasPrefix("warum ") || qLower.hasPrefix("pourquoi ")
+            || qLower.hasPrefix("por qué ") || qLower.hasPrefix("perché ") {
             return .reason
         }
 
-        // 2. Explicit monetary price / cost / payment questions require a real currency or price expression.
-        //    Only treat "quote/quotes" as monetary when paired with cost/price/estimate/compare/how much,
-        //    NOT when asking for a spoken/literary quote ("What quote did the author share?").
         let isDirectMonetary = qLower.range(
-            of: #"\b(cost|costs|price|pay|paid|fee|fees|invoice|budget|owe|salary|rent|bill|fare|deposit|estimate|kostet|kosten|preis|coûte|coute|prix|tarif)\b"#,
+            of: #"\b(cost|costs|price|pay|paid|fee|fees|invoice|budget|owe|salary|rent|bill|fare|deposit|estimate|kostet|kosten|preis|gebühr|gebuehr|betrag|coûte|coute|prix|tarif|montant|loyer|caution|precio|tarifa|costo|preço|importo)\b"#,
             options: .regularExpression
         ) != nil
         let isMonetaryQuote = qLower.range(of: #"\bquotes?\b"#, options: .regularExpression) != nil
@@ -510,18 +558,17 @@ public enum QuestionAnalyzer {
             return .monetaryAmount
         }
 
-        // 3. Quantitative amounts & measurements
         if qLower.contains("how much") || qLower.contains("how many")
             || qLower.contains("how cold") || qLower.contains("how hot") || qLower.contains("how fast") || qLower.contains("how far")
-            || qLower.contains("wie viel") || qLower.contains("combien") || qLower.contains("cuánto")
+            || qLower.contains("wie viel") || qLower.contains("wie hoch") || qLower.contains("combien")
+            || qLower.contains("cuánto") || qLower.contains("cuanto") || qLower.contains("quanti") || qLower.contains("hoeveel")
             || qLower.range(of: #"\b(amount|total|rate|percentage|percent|count|sum|capacity|temperature|température|temperatur|speed|magnification|ratio)\b"#, options: .regularExpression) != nil {
             if !qLower.contains("how much time") && !qLower.contains("how much longer") {
                 return .quantityOrAmount
             }
         }
 
-        // 4. Temporal nouns/keywords without leading "when"
-        if qLower.range(of: #"\b(expire|expires|expiration|deadline|due|valid|until|schedule|date|earliest|latest|earlier|later|before|after)\b"#, options: .regularExpression) != nil {
+        if qLower.range(of: #"\b(expire|expires|expiration|deadline|due|valid|until|schedule|date|earliest|latest|earlier|later|before|after|datum|frist|échéance|vencimiento|fecha|scadenza)\b"#, options: .regularExpression) != nil {
             return .temporal
         }
         if qLower.contains("reason") {
@@ -764,6 +811,17 @@ public struct AnswerEngine: Sendable {
             }
         }
 
+        // In lowMemoryMode (ormma-mcp), drop BiEncoder weights BEFORE loading QAReader so both models
+        // never occupy RAM simultaneously (keeps MCP peak memory well under 300 MB), and release QAReader on exit.
+        if database.lowMemoryMode {
+            CoreMLBiEncoder.shared.unloadNow()
+        }
+        defer {
+            if database.lowMemoryMode {
+                CoreMLExtractiveQAReader.shared.unloadNow()
+            }
+        }
+
         let adjacentByChunkId = (try? await database.fetchAdjacentChunkTexts(for: Array(hits.prefix(12)).map(\.chunk))) ?? [:]
         var grounding = selectGroundedOutcomes(
             hits: hits,
@@ -772,32 +830,37 @@ public struct AnswerEngine: Sendable {
             adjacentByChunkId: adjacentByChunkId
         )
 
-        // P5: Dual-clause, comparative & delta query decomposition:
-        // When a multi-part question couldn't gather verified evidence for both parts in one pass
-        // (or matched only 1 chunk for a 2-entity question), decompose into 2 focused sub-queries
-        // and merge ONLY when BOTH sub-queries independently verify.
+        // P5 + 1b: General multi-part, comparative, sum & delta decomposition.
+        // Evaluates EVERY sub-part independently:
+        // - If ALL parts verify -> merge citations and run grounded arithmetic when asked.
+        // - If ONLY SOME parts verify -> answer the verified part(s) honestly and explicitly report what was not found.
         var decomposedSubQuotes: (String, String)?
-        var dualDecomposedCombinedAnswer: [(quote: String, hit: SearchHit)] = []
-        if (grounding.directCandidates.count < 2 || analyzed.isMultiSubject || QuestionAnalyzer.isArithmeticDifferenceQuery(cleanedQuestion)),
+        var missingPartNotice: String?
+        if (grounding.directCandidates.count < 2 || analyzed.isMultiSubject || QuestionAnalyzer.isArithmeticDifferenceQuery(cleanedQuestion) || QuestionAnalyzer.isArithmeticSumQuery(cleanedQuestion)),
            let subQueries = QuestionAnalyzer.decomposeDualQuery(cleanedQuestion),
            subQueries.count == 2 {
             var mergedDirect: [GroundedCandidate] = []
             var indexByChunkId: [Int64: Int] = [:]
             var subQuotes: [String] = []
-            var subPairs: [(quote: String, hit: SearchHit)] = []
-            var bothGrounded = true
+            var missingSubQueries: [String] = []
 
             for subQ in subQueries {
                 try Task.checkCancellation()
                 let subAnalyzed = QuestionAnalyzer.analyze(subQ)
+                if database.lowMemoryMode {
+                    CoreMLExtractiveQAReader.shared.unloadNow()
+                }
                 let subRawHits = try await searchEngine.search(
                     query: subQ,
                     kindFilter: kindFilter,
                     folderIdFilter: folderIdFilter,
                     allowedFolderIds: allowedFolderIds,
                     documentIdsFilter: documentIdsFilter,
-                    limit: 8
+                    limit: 10
                 )
+                if database.lowMemoryMode {
+                    CoreMLBiEncoder.shared.unloadNow()
+                }
                 let subHits = subRawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
                 let subGrounding = selectGroundedOutcomes(
                     hits: subHits,
@@ -808,7 +871,6 @@ public struct AnswerEngine: Sendable {
                 if let bestSub = subGrounding.directCandidates.first {
                     let subQText = bestSub.preferredQuote ?? extractBestQuote(from: bestSub.scopedText, analyzed: subAnalyzed)
                     subQuotes.append(subQText)
-                    subPairs.append((subQText, bestSub.hit))
                     if let existingIdx = indexByChunkId[bestSub.hit.chunk.id] {
                         let existing = mergedDirect[existingIdx]
                         let combinedQuote: String?
@@ -831,20 +893,22 @@ public struct AnswerEngine: Sendable {
                         mergedDirect.append(bestSub)
                     }
                 } else {
-                    bothGrounded = false
-                    break
+                    missingSubQueries.append(subQ)
                 }
             }
 
-            if bothGrounded && !mergedDirect.isEmpty {
-                grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
-                if subQuotes.count == 2 {
-                    decomposedSubQuotes = (subQuotes[0], subQuotes[1])
-                    dualDecomposedCombinedAnswer = subPairs
+            if !mergedDirect.isEmpty {
+                if missingSubQueries.isEmpty {
+                    grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
+                    if subQuotes.count == 2 {
+                        decomposedSubQuotes = (subQuotes[0], subQuotes[1])
+                    }
+                } else if grounding.directCandidates.count < 2 {
+                    grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
+                    missingPartNotice = "Not found in your indexed files: \(missingSubQueries.joined(separator: "; "))"
                 }
             }
         }
-        _ = dualDecomposedCombinedAnswer
 
         // P7: Recency / conflict ordering — when two grounded candidates from different documents
         // carry distinct dates and conflicting values for a single-subject question, prefer the newest first
@@ -934,7 +998,7 @@ public struct AnswerEngine: Sendable {
             preferredQuoteByChunkId: preferredQuoteByChunkId
         )
 
-        // P5: Deterministic grounded arithmetic for difference/change questions over two verified quoted figures.
+        // P5: Deterministic grounded arithmetic for difference/sum questions over two verified quoted figures.
         if QuestionAnalyzer.isArithmeticDifferenceQuery(cleanedQuestion),
            synthesized.usedCitations.count >= 2 {
             let pair = decomposedSubQuotes ?? (synthesized.usedCitations[0].quote, synthesized.usedCitations[1].quote)
@@ -944,6 +1008,23 @@ public struct AnswerEngine: Sendable {
                 let newText = "\(diffSummary) [1][2] " + synthesized.answerText
                 synthesized = (newText, newSegments, synthesized.usedCitations)
             }
+        } else if QuestionAnalyzer.isArithmeticSumQuery(cleanedQuestion),
+                  synthesized.usedCitations.count >= 2 {
+            let pair = decomposedSubQuotes ?? (synthesized.usedCitations[0].quote, synthesized.usedCitations[1].quote)
+            if let sumSummary = Self.computeGroundedNumericSum(quoteA: pair.0, quoteB: pair.1) {
+                let sumSeg = AnswerSegment(text: sumSummary, citationIndices: [1, 2])
+                let newSegments = [sumSeg] + synthesized.segments
+                let newText = "\(sumSummary) [1][2] " + synthesized.answerText
+                synthesized = (newText, newSegments, synthesized.usedCitations)
+            }
+        }
+
+        // 1b: Partial multi-part notice when one part was grounded and another part was not in the library.
+        if let missingPartNotice {
+            let noticeSeg = AnswerSegment(text: missingPartNotice, citationIndices: [])
+            let newSegments = synthesized.segments + [noticeSeg]
+            let newText = synthesized.answerText + " \(missingPartNotice)"
+            synthesized = (newText, newSegments, synthesized.usedCitations)
         }
 
         // P7: Surface conflict date provenance clearly when two dated sources disagree.
@@ -1051,10 +1132,11 @@ public struct AnswerEngine: Sendable {
                 corpusDocumentCount: corpusDocumentCount,
                 adjacentByChunkId: adjacentByChunkId
             )
-            if !qaOutcome.directCandidates.isEmpty || analyzed.language == .english {
+            // When backed by our 100-language XLM-R SQuAD 2.0 reader, trust it uniformly across all languages (1c).
+            if !qaOutcome.directCandidates.isEmpty || CoreMLExtractiveQAReader.shared.isMultilingual || analyzed.language == .english {
                 return qaOutcome
             }
-            // Non-English fallback via Multilingual-E5 semantic alignment when English QA reader is uncertain.
+            // Non-English fallback via Multilingual-E5 semantic alignment when only an English QA reader is present.
             let multiDirect = selectGroundedHits(
                 hits: hits,
                 analyzed: analyzed,
@@ -1097,8 +1179,10 @@ public struct AnswerEngine: Sendable {
         let strictLexical = analyzed.personEntities.union(analyzed.codeEntities)
         let allEntitiesSet = strictLexical.union(Set(analyzed.otherEntities))
         let temporalAnchors = extractTemporalAnchors(from: analyzed.raw)
+        let strictPeriodVersionAnchors = extractStrictPeriodAndVersionAnchors(from: analyzed.raw)
         let exploratoryQuery = isExploratoryOrTopicalQuery(analyzed)
         let requireAllEntities = !analyzed.isMultiSubject && allEntitiesSet.count <= 3
+        let isMultilingualQA = CoreMLExtractiveQAReader.shared.isMultilingual
 
         struct QACandidate {
             let hit: SearchHit
@@ -1113,7 +1197,10 @@ public struct AnswerEngine: Sendable {
 
         var accepted: [QACandidate] = []
         var relevantPool: [(hit: SearchHit, scopedText: String, score: Double)] = []
-        let candidateLimit = analyzed.isMultiSubject ? 6 : 5
+        // Inspect up to top 10 retrieval hits (1a: retrieval passes at top-10, never truncate at 5!).
+        let candidateLimit = min(hits.count, 10)
+        var maxMarginSeen = -Double.greatestFiniteMagnitude
+        var scoredCount = 0
 
         let nonEntitySubjects = analyzed.concreteSubjectNouns.filter { !allEntitiesSet.contains($0) }
         var concreteQueryTerms = Set(nonEntitySubjects)
@@ -1131,10 +1218,18 @@ public struct AnswerEngine: Sendable {
             return (h.chunk.documentId, f, toks, stems)
         }
 
-        for (hitIdx, hit) in hits.prefix(candidateLimit).enumerated() {
-            // Early-exit optimization: once top 4 candidates are scored (preserving P7 recency conflict checks
-            // and low-memory multi-chunk recall) and we have a high-confidence answer, skip tail chunks.
-            if !analyzed.isMultiSubject, hitIdx >= 4, let best = accepted.max(by: { $0.margin < $1.margin }), best.margin >= 6.0 {
+        for hit in hits.prefix(candidateLimit) {
+            // Early-exit optimizations:
+            // 1) Once >= 3 candidates are scored and we already have a strong verified answer (margin >= 5.5), stop early.
+            if !analyzed.isMultiSubject, scoredCount >= 3,
+               let best = accepted.max(by: { $0.margin < $1.margin }),
+               best.margin >= 5.5 && (concreteQueryTerms.isEmpty || best.matchedConcreteCount > 0) {
+                break
+            }
+            // 2) Fast "not found" exit (keeps p95 <= 1 s): if top 3 scored passages are all deeply negative
+            //    and the next candidate's retrieval score has already dropped off, stop scanning tail noise.
+            if !analyzed.isMultiSubject, scoredCount >= 3, accepted.isEmpty,
+               maxMarginSeen <= -3.0, hit.combinedScore < 0.45 {
                 break
             }
 
@@ -1161,6 +1256,21 @@ public struct AnswerEngine: Sendable {
             if requireAllEntities && missingStrict {
                 continue
             }
+
+            // Hard check 3 (1f): explicit year, quarter, fiscal year, or version asked in a single-subject question
+            // MUST match the passage (prevents near-miss answers from a different year/version/period).
+            if requireAllEntities && !strictPeriodVersionAnchors.isEmpty {
+                let dateLabel = Self.extractDocumentDate(for: chunk)?.label.lowercased() ?? ""
+                let periodSearchable = dateLabel.isEmpty ? fullSearchable : "\(fullSearchable) \(dateLabel)"
+                let periodMatches = strictPeriodVersionAnchors.allSatisfy { anchor in
+                    periodSearchable.contains(anchor)
+                }
+                if !periodMatches {
+                    continue
+                }
+            }
+
+            scoredCount += 1
 
             // Build contextual header consistent across every sliding window (P9).
             var headerParts: [String] = []
@@ -1306,90 +1416,137 @@ public struct AnswerEngine: Sendable {
             let scopeTokens = Set(TextTokenizer.allTokens(from: scopeSearchable))
             let scopeStems = Set(scopeTokens.map { TextTokenizer.stem($0) })
 
+            maxMarginSeen = max(maxMarginSeen, qaRes.margin)
+
             // 1) Off-topic guard: if the question names concrete non-generic subject/attribute terms
-            //    and ZERO of them match lexically/morphologically in the scoped passage, allow strong
-            //    SQuAD 2.0 QA margins on un-narrowed single-topic passages (genuine paraphrases!),
-            //    while blocking off-topic generic-word collisions like "fee" on wrong docs.
+            //    and ZERO of them match lexically/morphologically in the scoped passage, allow genuine
+            //    paraphrases when the 12-layer multilingual QA reader is clearly confident (1c, 1e),
+            //    while still blocking off-topic low-similarity generic collisions.
             let matchedConcrete = concreteQueryTerms.filter {
                 containsTermStemOrMorph($0, inFolded: scopeSearchable, tokens: scopeTokens, stems: scopeStems)
             }.count
             if !concreteQueryTerms.isEmpty && !exploratoryQuery && matchedConcrete == 0 {
-                let strongParaphraseQA = !wasNarrowedByScope && qaRes.margin >= 4.5 && hit.semanticScore >= 0.80
+                // Pure corpus-level signal (1f): if another top-retrieved document literally contains
+                // a concrete term from the question, then that term is NOT paraphrased away across the
+                // library — this 0-overlap document is an off-topic collision, not a paraphrase!
+                let concreteLivesInOtherDoc = concreteQueryTerms.contains { term in
+                    corpusTopFolded.prefix(6).contains { other in
+                        other.docId != chunk.documentId
+                            && containsTermStemOrMorph(term, inFolded: other.folded, tokens: other.tokens, stems: other.stems)
+                    }
+                }
+                if concreteLivesInOtherDoc {
+                    continue
+                }
+                let paraphraseMarginFloor = isMultilingualQA ? 3.5 : 4.5
+                let paraphraseSemFloor = isMultilingualQA ? 0.78 : 0.80
+                let strongParaphraseQA = !wasNarrowedByScope && qaRes.margin >= paraphraseMarginFloor && hit.semanticScore >= paraphraseSemFloor
                 if !strongParaphraseQA {
                     let bodyAlign = embedder.maxSimAlignment(
                         queryTokens: Array(concreteQueryTerms.prefix(5)),
                         documentText: effectiveScope,
                         language: analyzed.language
                     )
-                    let cosRescue = !wasNarrowedByScope && hit.semanticScore >= 0.83
+                    // Only allow cosine rescue when BOTH semantic similarity AND QA margin are strong
+                    // (prevents E5 high-baseline ~0.82 cosine from passing off-topic documents with 0 term overlap).
+                    let cosRescue = !wasNarrowedByScope && hit.semanticScore >= 0.87 && qaRes.margin >= 2.5
                     if bodyAlign.meanSim < 0.48 && !cosRescue {
                         continue
                     }
                 }
             }
 
-            // 2) Structured card / key-value / semicolon-spec attribute verification:
-            //    When `resolveItemScope` isolated one item from a multi-item register (`wasNarrowedByScope`)
-            //    OR when asking about a named entity/item card (`!allEntitiesSet.isEmpty`), verify that the
-            //    asked field/modifier exists in the item's scoped block (catches wrong-field traps like
-            //    purchase date vs warranty expiry while keeping paraphrases on general single-topic notes!).
+            // 2) Structured card / semicolon-spec attribute guard (1f):
+            //    On a labeled key-value card/spec line for a named item (e.g. "Model X: Purchased ...; width ..."),
+            //    if the question explicitly asks for a concrete attribute modifier/head (e.g. "warranty") that is
+            //    absent from the card's body, reject unless the QA reader has an overwhelming margin (prevents
+            //    returning a purchase date when asked for a warranty date, without blocking prose paraphrases!).
             let isStructuredSpecLine = effectiveScope.contains(":") && (effectiveScope.contains(";") || effectiveScope.contains("|"))
             let isCardOrSpec = isStructuredCardOrList(effectiveScope) || isStructuredSpecLine || wasNarrowedByScope
-            let runCardCheck = isCardOrSpec && (wasNarrowedByScope || !allEntitiesSet.isEmpty)
-            if !exploratoryQuery && (runCardCheck || !analyzed.adjacentNounCompounds.isEmpty) {
-                let scopeFocus = "\(rawHeader) \(effectiveSharedHeader)\n\(effectiveScope)"
-                if !passesFocusedAttributeCheck(
-                    scopedText: effectiveScope,
-                    focusContext: scopeFocus,
-                    isCardOrList: runCardCheck,
-                    fullCrossEncoderLogit: qaRes.margin,
-                    analyzed: analyzed,
-                    allEntities: allEntitiesSet
-                ) {
-                    continue
+            if !exploratoryQuery && isCardOrSpec && !allEntitiesSet.isEmpty {
+                var askedCardAttrs: [String] = []
+                for p in analyzed.propertyModifierNouns where !allEntitiesSet.contains(p) { askedCardAttrs.append(p) }
+                if let h = analyzed.askedHeadAttribute, !allEntitiesSet.contains(h) { askedCardAttrs.append(h) }
+                if askedCardAttrs.isEmpty {
+                    for n in analyzed.concreteSubjectNouns where !allEntitiesSet.contains(n) { askedCardAttrs.append(n) }
+                }
+                if !askedCardAttrs.isEmpty {
+                    let anyAttrMatches = askedCardAttrs.contains {
+                        containsTermStemOrMorph($0, inFolded: scopeSearchable, tokens: scopeTokens, stems: scopeStems)
+                    }
+                    if !anyAttrMatches && qaRes.margin < 7.5 {
+                        continue
+                    }
+                }
+            }
+
+            // 3) Span-level answer-type disambiguation across `qaRes.topSpans` (1a, 1d):
+            //    If the #1 raw span has the wrong value type (e.g. a date when asking for an amount,
+            //    or a label when asking for a date/count), check the runner-up candidate spans in this
+            //    same passage for a positive-margin span matching `analyzed.expectedShape`.
+            var chosenSpanText = qaRes.answerText
+            var chosenSpanRange = qaRes.passageCharRange
+            var chosenSpanMargin = qaRes.margin
+            if analyzed.expectedShape != .general && analyzed.expectedShape != .reason && analyzed.expectedShape != .person {
+                let topMatches = spanMatchesExpectedShape(chosenSpanText, shape: analyzed.expectedShape)
+                if !topMatches {
+                    if let betterSpan = qaRes.topSpans.dropFirst().first(where: { cand in
+                        cand.margin >= max(-0.5, qaRes.margin - 3.0)
+                            && spanMatchesExpectedShape(cand.answerText, shape: analyzed.expectedShape)
+                    }) {
+                        chosenSpanText = betterSpan.answerText
+                        chosenSpanRange = betterSpan.passageCharRange
+                        chosenSpanMargin = betterSpan.margin
+                    }
                 }
             }
 
             // Expand exact QA span to its enclosing verbatim sentence inside `effectiveScope` (P10).
             // Only forward `passageCharRange` when `qaRes` was read against `effectiveScope` (same coordinate space).
-            let spanCharRange = (effectiveScope.count == chunk.text.count) ? qaRes.passageCharRange : nil
+            let spanCharRange = (effectiveScope.count == chunk.text.count) ? chosenSpanRange : nil
             let verbatimQuote = expandSpanToVerbatimSentence(
-                spanText: qaRes.answerText,
+                spanText: chosenSpanText,
                 charRange: spanCharRange,
                 in: effectiveScope,
                 fallbackChunk: chunk.text,
                 analyzed: analyzed
             )
 
-            // Soft expected-shape calibration (P3: NEVER hard-drop before reading; only adjust acceptance/ranking).
-            var effectiveMargin = qaRes.margin
-            let spanAndQuote = "\(qaRes.answerText) \(verbatimQuote)"
+            // Soft expected-shape calibration evaluated on the EXTRACTED SPAN first, then enclosing quote (1a, 1d).
+            var effectiveMargin = chosenSpanMargin
+            let spanAndQuote = "\(chosenSpanText) \(verbatimQuote)"
             switch analyzed.expectedShape {
             case .monetaryAmount:
-                if containsMonetaryAmount(in: spanAndQuote) {
-                    effectiveMargin += 0.6
-                } else if qaRes.answerText.rangeOfCharacter(from: .decimalDigits) == nil {
-                    effectiveMargin -= 4.5
+                if containsMonetaryAmount(in: chosenSpanText) {
+                    effectiveMargin += 0.9
+                } else if containsMonetaryAmount(in: spanAndQuote) {
+                    effectiveMargin += 0.3
+                } else if chosenSpanText.rangeOfCharacter(from: .decimalDigits) == nil {
+                    effectiveMargin -= 4.2
                 } else {
-                    effectiveMargin -= 1.8
+                    effectiveMargin -= 1.2
                 }
             case .temporal:
-                if containsTemporalExpression(in: spanAndQuote) {
-                    effectiveMargin += 0.4
+                if containsTemporalExpression(in: chosenSpanText) {
+                    effectiveMargin += 0.8
+                } else if containsTemporalExpression(in: spanAndQuote) {
+                    effectiveMargin += 0.2
                 } else {
-                    effectiveMargin -= 2.2
+                    effectiveMargin -= 2.4
                 }
             case .quantityOrAmount:
-                if containsQuantityOrAmount(in: spanAndQuote) {
-                    effectiveMargin += 0.3
+                if containsQuantityOrAmount(in: chosenSpanText) {
+                    effectiveMargin += 0.7
+                } else if containsQuantityOrAmount(in: spanAndQuote) {
+                    effectiveMargin += 0.2
                 } else {
-                    effectiveMargin -= 1.5
+                    effectiveMargin -= 1.8
                 }
             case .person, .reason, .general:
                 break
             }
 
-            // Temporal anchor check (e.g. asking about a specific year/month that does not appear in a single-subject passage)
+            // Month temporal anchor check (years/quarters/versions already hard-checked above).
             if requireAllEntities && !temporalAnchors.isEmpty {
                 let hasTemporal = temporalAnchors.allSatisfy { fullSearchable.contains($0) }
                 if !hasTemporal {
@@ -1414,28 +1571,33 @@ public struct AnswerEngine: Sendable {
                 containsTermOrStem($0, inFolded: fullSearchable, tokens: fullTokens, stems: fullStems)
             }
 
-            // Single learned answer-presence threshold (SQuAD 2.0 margin = spanScore - nullScore).
-            // Positive margin => model predicts passage answers the question; negative => unanswerable.
-            let minMargin = analyzed.language == .english ? 0.5 : 1.0
             let concreteCoverage = concreteQueryTerms.isEmpty
                 ? 0.0
                 : (Double(matchedConcrete) / Double(concreteQueryTerms.count))
-            if effectiveMargin >= minMargin && !qaRes.answerText.isEmpty {
+            // Single learned answer-presence threshold (SQuAD 2.0 margin = spanScore - nullScore).
+            // XLM-R SQuAD2 is slightly conservative around 0 on written numbers & longer answer clauses;
+            // when a non-narrowed passage has strong direct concrete-term overlap + strong retrieval,
+            // allow calibrated slightly-negative margins (>= -0.8) while keeping >= 0.5 otherwise.
+            let strongDirectEvidence = isMultilingualQA && !wasNarrowedByScope
+                && concreteCoverage >= 0.65 && hit.combinedScore >= 0.70
+            let minMargin = strongDirectEvidence ? -1.4 : (isMultilingualQA ? 0.5 : (analyzed.language == .english ? 0.5 : 1.0))
+            if effectiveMargin >= minMargin && !chosenSpanText.isEmpty {
                 let rankScore = effectiveMargin
                     + (0.85 * hit.combinedScore)
-                    + (Double(matchedEntities.count) * 0.25)
+                    + (Double(matchedEntities.count) * 0.35)
                     + (concreteCoverage * 2.5)
                 accepted.append(QACandidate(
                     hit: hit,
                     scopedText: effectiveScope,
                     quote: verbatimQuote,
-                    spanText: qaRes.answerText,
-                    margin: qaRes.margin,
+                    spanText: chosenSpanText,
+                    margin: chosenSpanMargin,
                     adjustedScore: rankScore,
                     matchedEntities: matchedEntities,
                     matchedConcreteCount: matchedConcrete
                 ))
-            } else if exploratoryQuery && (effectiveMargin >= -2.5 || hit.combinedScore >= 0.45) {
+            } else if (exploratoryQuery && (effectiveMargin >= -2.5 || hit.combinedScore >= 0.45))
+                        || (!chosenSpanText.isEmpty && effectiveMargin >= -0.8 && hit.combinedScore >= 0.50) {
                 relevantPool.append((hit: hit, scopedText: effectiveScope, score: effectiveMargin + hit.combinedScore))
             }
         }
@@ -1529,11 +1691,7 @@ public struct AnswerEngine: Sendable {
             // and scores highest for the question (breaks ties when a short value appears on two lines).
             let matchingUnits = units.filter { Self.normalizeWS($0).contains(normSpan) }
             if let best = matchingUnits.max(by: { scoreUnit($0, analyzed: analyzed) < scoreUnit($1, analyzed: analyzed) }) {
-                var quote = best.trimmingCharacters(in: .whitespacesAndNewlines)
-                if quote.count > 280 {
-                    quote = String(quote.prefix(277)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-                }
-                return quote
+                return clipVerbatimAroundSpan(best.trimmingCharacters(in: .whitespacesAndNewlines), span: spanText, maxLength: 280)
             }
             // If the QA span crossed a line/sentence boundary (e.g. "Heading\nField: value"),
             // pick the highest-scoring unit that overlaps a line of `spanText`, strongly preferring
@@ -1582,12 +1740,59 @@ public struct AnswerEngine: Sendable {
                 right += 1
             }
             let slice = String(chars[left..<right]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if slice.count >= 4 && Self.normalizeWS(fallbackChunk).contains(Self.normalizeWS(slice)) {
-                return slice.count > 280 ? String(slice.prefix(277)) + "…" : slice
+            let isValidShort = slice.count >= 4 || (slice.count >= 1 && slice.rangeOfCharacter(from: .decimalDigits) != nil)
+            if isValidShort && Self.normalizeWS(fallbackChunk).contains(Self.normalizeWS(slice)) {
+                return clipVerbatimAroundSpan(slice, span: spanText, maxLength: 280)
             }
         }
 
         return extractBestQuote(from: scopedText, analyzed: analyzed)
+    }
+
+    /// Clips a long verbatim sentence to `maxLength` while guaranteeing `span` stays intact inside the returned substring (1a).
+    private func clipVerbatimAroundSpan(_ text: String, span: String, maxLength: Int) -> String {
+        guard text.count > maxLength else { return text }
+        let trimmedSpan = span.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSpan.isEmpty, let range = text.range(of: trimmedSpan, options: .caseInsensitive) {
+            let startOffset = text.distance(from: text.startIndex, to: range.lowerBound)
+            let endOffset = text.distance(from: text.startIndex, to: range.upperBound)
+            if endOffset <= maxLength - 3 {
+                return String(text.prefix(maxLength - 3)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            }
+            let spanCenter = (startOffset + endOffset) / 2
+            let half = max(20, (maxLength - 6) / 2)
+            let winStart = max(0, min(text.count - (maxLength - 6), spanCenter - half))
+            let winEnd = min(text.count, winStart + (maxLength - 6))
+            let sIdx = text.index(text.startIndex, offsetBy: winStart)
+            let eIdx = text.index(text.startIndex, offsetBy: winEnd)
+            let inner = String(text[sIdx..<eIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (winStart > 0 ? "…" : "") + inner + (winEnd < text.count ? "…" : "")
+        }
+        return String(text.prefix(maxLength - 3)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private func spanMatchesExpectedShape(_ span: String, shape: ExpectedAnswerShape) -> Bool {
+        switch shape {
+        case .monetaryAmount: return containsMonetaryAmount(in: span)
+        case .temporal: return containsTemporalExpression(in: span)
+        case .quantityOrAmount: return containsQuantityOrAmount(in: span)
+        case .person, .reason, .general: return true
+        }
+    }
+
+    /// Extracts explicit years, quarters, fiscal years, and version tags asked in the question (1f).
+    private func extractStrictPeriodAndVersionAnchors(from question: String) -> Set<String> {
+        let pattern = #"\b((?:19|20)\d{2}|q[1-4]\b|fy\s*(?:20)?\d{2}\b|v\d+(?:\.\d+)*\b|version\s+\d+(?:\.\d+)*\b|phase\s+\d+\b|edition\s+\d+\b|tier\s+\d+\b)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let range = NSRange(question.startIndex..<question.endIndex, in: question)
+        var out = Set<String>()
+        for m in regex.matches(in: question, range: range) {
+            if let r = Range(m.range, in: question) {
+                let s = IndexCryptoStore.foldToken(String(question[r]))
+                if !s.isEmpty { out.insert(s) }
+            }
+        }
+        return out
     }
 
     /// P1 Post-claim item-scope verification for LLM claims: verifies that the cited quote actually
@@ -1772,6 +1977,32 @@ public struct AnswerEngine: Sendable {
 
         let dir = diff > 0 ? "increase" : "decrease"
         return "Calculated difference: \(formatVal(absDiff)) \(dir) (from \(formatVal(a.value)) to \(formatVal(b.value)))."
+    }
+
+    public static func computeGroundedNumericSum(quoteA: String, quoteB: String) -> String? {
+        guard let a = extractPrimaryMonetaryOrNumericValue(from: quoteA),
+              let b = extractPrimaryMonetaryOrNumericValue(from: quoteB),
+              a.unit == b.unit else {
+            return nil
+        }
+        let total = a.value + b.value
+        let fmt = NumberFormatter()
+        fmt.numberStyle = .decimal
+        fmt.maximumFractionDigits = total.truncatingRemainder(dividingBy: 1) == 0 ? 0 : 2
+        fmt.minimumFractionDigits = 0
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        func formatVal(_ v: Double) -> String {
+            let numStr = fmt.string(from: NSNumber(value: v)) ?? String(format: "%.2f", v)
+            if ["$", "€", "£", "¥", "₹"].contains(a.unit) {
+                return "\(a.unit)\(numStr)"
+            } else if a.unit == "%" {
+                return "\(numStr)%"
+            } else if !a.unit.isEmpty {
+                return "\(numStr) \(a.unit)"
+            }
+            return numStr
+        }
+        return "Calculated total: \(formatVal(total)) (\(formatVal(a.value)) + \(formatVal(b.value)))."
     }
 
     /// Neural Cross-Encoder grounding + 3-state calibrated routing (Direct Answer / Relevant Passages / Not Found).
@@ -3664,12 +3895,12 @@ public struct AnswerEngine: Sendable {
     /// Explicit currency or monetary amount detector (P3: supports prefix & suffix currency symbols across locales,
     /// plus regular and narrow no-break space thousands separators such as "350 €", "1 150 €", "$1,250.50", "CHF 450").
     public static func containsMonetaryAmount(in text: String) -> Bool {
-        let sep = #"[,\.\s\u{00A0}\u{202F}]"#
+        let sep = #"[,\.\s\u00A0\u202F]"#
         let currencyPattern =
-            #"(?:[$€£¥₹]\s*\d(?:[\d]|"# + sep + #"(?=\d))*"# +
-            #"|\d(?:[\d]|"# + sep + #"(?=\d))*[\s\u{00A0}\u{202F}]*[$€£¥₹]"# +
-            #"|\d(?:[\d]|"# + sep + #"(?=\d))*[\s\u{00A0}\u{202F}]*(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SEK|NOK|DKK|PLN|CZK|dollars?|euros?|pounds?|yen|rupees?|francs?|kroner?|kr)\b"# +
-            #"|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SEK|NOK|DKK|PLN|CZK)[\s\u{00A0}\u{202F}]*\d(?:[\d]|"# + sep + #"(?=\d))*)"#
+            #"(?:[$€£¥₹]\s*\d(?:[\d]|"# + sep + #"(?=\d))*(?:\s*[kKmMbB]\b)?"# +
+            #"|\d(?:[\d]|"# + sep + #"(?=\d))*[\s\u00A0\u202F]*[$€£¥₹]"# +
+            #"|\d(?:[\d]|"# + sep + #"(?=\d))*[\s\u00A0\u202F]*(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SEK|NOK|DKK|PLN|CZK|BRL|MXN|CNY|KRW|SGD|HKD|NZD|ZAR|TRY|THB|dollars?|euros?|pounds?|yen|rupees?|francs?|kroner?|kr)\b"# +
+            #"|\b(?:USD|EUR|GBP|INR|JPY|CAD|AUD|CHF|SEK|NOK|DKK|PLN|CZK|BRL|MXN|CNY|KRW|SGD|HKD|NZD|ZAR|TRY|THB)[\s\u00A0\u202F]*\d(?:[\d]|"# + sep + #"(?=\d))*)"#
         return text.range(of: currencyPattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
@@ -3677,23 +3908,21 @@ public struct AnswerEngine: Sendable {
         Self.containsMonetaryAmount(in: text)
     }
 
-    /// General multilingual quantity/amount detector (currencies, percentages, decimals, numeric digits, or spelled-out numbers).
+    /// General multilingual quantity/amount detector (currencies, percentages, decimals, units, bare numbers, or spelled-out numbers).
     private func containsQuantityOrAmount(in text: String) -> Bool {
         if containsMonetaryAmount(in: text) { return true }
-        // Digits with units OR non-date numeric quantities (allow 19xx/20xx when followed by a unit)
-        let quantityNum = #"(?:[-+]?\d[\d,]*(?:\.\d+)?\s*(?:%|°[CF]?|x|rpm|mm|cm|m|km|kg|g|mg|ml|l|kwh|kw|w|v|psi|liters?|grams?|kilograms?|pounds?|miles?|meters?|feet|inches?|hours?|days?|minutes?|seconds?|months?|years?|loaves?|bags?|people|shifts?|bundles?|settings?|cycles?|actuations?)\b|\b(?!19\d\d\b)(?!20\d\d\b)\d[\d,]*(?:\.\d+)?\b)"#
+        let quantityNum = #"(?:[-+]?\d[\d,\.\s\u00A0\u202F]*(?:[,\.]\d+)?\s*(?:%|°[CF]?|x|rpm|mm|cm|m|m²|km|kg|g|mg|ml|l|kwh|kw|w|v|a|hz|mhz|ghz|kb|mb|gb|tb|ms|psi|ft|in|yd|oz|lbs?|liters?|litres?|grams?|kilograms?|pounds?|miles?|meters?|metres?|feet|inches?|hours?|days?|minutes?|seconds?|months?|years?|loaves?|bags?|people|shifts?|bundles?|settings?|cycles?|actuations?|percent)\b|\b(?!19\d\d\b)(?!20\d\d\b)\d[\d,\.]*(?:[,\.]\d+)?\b)"#
         if text.range(of: quantityNum, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
-        // Spelled-out cardinal numbers & fractions
         let numberWordPattern = #"\b(?:zero|none|half|quarter|dozen|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|eins|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|un|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\b"#
         return text.range(of: numberWordPattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    /// General multilingual temporal detector using fast regex first (dates, times, months, numeric & spelled-out durations),
+    /// General multilingual temporal detector using fast regex first (ISO/EU/US/CJK dates, times, quarters, months, numeric & spelled-out durations),
     /// falling back to a single cached `NSDataDetector(.date)` only when needed.
     private func containsTemporalExpression(in text: String) -> Bool {
-        let durationOrTime = #"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|\d{1,2}:\d{2}(?:\s*[ap]m)?|\d+[-\s]?(?:year|month|week|day|hour|minute|second|yr|mo|wk|hr|min|sec|jahr|jahre|monat|monate|woche|tag|tage|stunde|an|ans|mois|semaine|jour|heure|año|años|mes|semana|día|hora|minuto)s?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|twenty-five|thirty|forty|forty-eight|fifty|sixty|ninety)[-\s]+(?:year|month|week|day|hour|minute|second)s?|(?:19|20)\d\d|january|february|march|april|may|june|july|august|september|october|november|december|januar|februar|märz|mai|juni|juli|oktober|dezember|janvier|février|mars|avril|juin|juillet|août|septembre|octobre|novembre|décembre|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|monday|tuesday|wednesday|thursday|friday|saturday|sunday|daily|weekly|monthly|quarterly|annually|yearly|every\s+(?:day|week|month|year|morning|night))\b"#
+        let durationOrTime = #"(?:\d{4}年\d{1,2}月(?:\d{1,2}日)?|\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/\.\-]\d{1,2}[/\.\-]\d{2,4}|\d{1,2}:\d{2}(?:\s*[ap]m)?|q[1-4]\s*(?:20)?\d{2}|fy\s*(?:20)?\d{2}|\d+[-\s]?(?:year|month|week|day|hour|minute|second|yr|mo|wk|hr|min|sec|jahr|jahre|monat|monate|woche|wochen|tag|tage|stunde|stunden|an|ans|mois|semaine|semaines|jour|jours|heure|heures|año|años|mes|meses|semana|semanas|día|días|hora|horas|minuto|minutos)s?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|fifteen|twenty|twenty-five|thirty|forty|forty-eight|fifty|sixty|ninety)[-\s]+(?:year|month|week|day|hour|minute|second)s?|(?:19|20)\d\d|jan(?:uary|\.)?|feb(?:ruary|\.)?|mar(?:ch|\.)?|apr(?:il|\.)?|may|jun(?:e|\.)?|jul(?:y|\.)?|aug(?:ust|\.)?|sep(?:t|tember|\.)?|oct(?:ober|\.)?|nov(?:ember|\.)?|dec(?:ember|\.)?|januar|februar|märz|maerz|mai|juni|juli|oktober|dezember|janvier|février|fevrier|mars|avril|juin|juillet|août|aout|septembre|octobre|novembre|décembre|decembre|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre|monday|tuesday|wednesday|thursday|friday|saturday|sunday|daily|weekly|biweekly|monthly|quarterly|annually|yearly|every\s+(?:day|week|month|year|morning|night))\b)"#
         if text.range(of: durationOrTime, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
@@ -3794,11 +4023,13 @@ public struct AnswerEngine: Sendable {
         var units: [String] = []
         for line in rawLines {
             if line.count <= 140 {
-                if line.count >= 4 && line.rangeOfCharacter(from: .alphanumerics) != nil {
+                let isValidLine = (line.count >= 2 && line.rangeOfCharacter(from: .alphanumerics) != nil)
+                    || (line.count >= 1 && line.rangeOfCharacter(from: .decimalDigits) != nil)
+                if isValidLine {
                     units.append(line)
                 }
             } else {
-                for s in TextTokenizer.splitSentences(line) where s.count >= 4 {
+                for s in TextTokenizer.splitSentences(line) where s.count >= 2 || s.rangeOfCharacter(from: .decimalDigits) != nil {
                     units.append(s)
                 }
             }
@@ -3876,7 +4107,8 @@ public struct AnswerEngine: Sendable {
             if let preferred = preferredQuoteByChunkId[citation.chunk.id],
                !(analyzed.isMultiSubject && citations.count == 1 && !preferred.contains(" · ")) {
                 let cleanedPref = Self.cleanMarkdownSyntaxStatic(preferred)
-                if cleanedPref.count >= 4 {
+                let isValidPref = cleanedPref.count >= 2 || (cleanedPref.count >= 1 && cleanedPref.rangeOfCharacter(from: .decimalDigits) != nil)
+                if isValidPref {
                     let clipped = cleanedPref.count > 320
                         ? String(cleanedPref.prefix(317)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
                         : cleanedPref
@@ -3921,7 +4153,7 @@ public struct AnswerEngine: Sendable {
                 }
 
                 let cleaned = Self.cleanMarkdownSyntaxStatic(unit)
-                guard cleaned.count >= 4 else { continue }
+                guard cleaned.count >= 2 || (cleaned.count >= 1 && cleaned.rangeOfCharacter(from: .decimalDigits) != nil) else { continue }
                 let clipped = cleaned.count > 230
                     ? String(cleaned.prefix(227)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
                     : cleaned

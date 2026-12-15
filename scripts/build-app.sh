@@ -101,6 +101,7 @@ if [[ -d "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" && -d "$ROOT_DIR/Models/Ormm
     ditto "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" "$RESOURCES_DIR/Models/OrmmaBiEncoder.mlmodelc"
     ditto "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" "$RESOURCES_DIR/Models/OrmmaQAReader.mlmodelc"
     [[ -f "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" "$RESOURCES_DIR/Models/OrmmaBiEncoder.emb4"
+    [[ -f "$ROOT_DIR/Models/OrmmaQAReader.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaQAReader.emb4" "$RESOURCES_DIR/Models/OrmmaQAReader.emb4"
     [[ -f "$ROOT_DIR/Models/spm_vocab.bin" ]] && cp "$ROOT_DIR/Models/spm_vocab.bin" "$RESOURCES_DIR/Models/spm_vocab.bin"
     [[ -f "$ROOT_DIR/Models/qa_vocab.txt" ]] && cp "$ROOT_DIR/Models/qa_vocab.txt" "$RESOURCES_DIR/Models/qa_vocab.txt"
     [[ -f "$ROOT_DIR/Models/manifest.json" ]] && cp "$ROOT_DIR/Models/manifest.json" "$RESOURCES_DIR/Models/manifest.json"

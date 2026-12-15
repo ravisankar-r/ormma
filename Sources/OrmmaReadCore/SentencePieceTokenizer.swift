@@ -222,7 +222,7 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
     /// XLM-RoBERTa single sequence encoding: `<s> tokens... </s> <pad>...` (`padId = 1`).
     public func encodeSingle(
         _ text: String,
-        bucketLengths: [Int] = [32, 64, 128, 192, 256]
+        bucketLengths: [Int] = [24, 48, 96, 160, 256]
     ) -> SingleEncoding {
         let maxLen = bucketLengths.last ?? 256
         let tokens = tokenizeToIds(text, maxTokens: max(1, maxLen - 2))
@@ -296,5 +296,168 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
         }
 
         return SingleEncoding(inputIds: inputIds, attentionMask: attentionMask, sequenceLength: seqLen)
+    }
+
+    public struct QAPairEncoding: Sendable {
+        public let inputIds: [Int32]
+        public let attentionMask: [Int32]
+        public let sequenceLength: Int
+        /// Token index where passage tokens start (right after `</s> </s>`).
+        public let passageTokenStart: Int
+        /// Exclusive token index where passage tokens end (before final `</s>`).
+        public let passageTokenEnd: Int
+        /// Character offsets `(start, end)` into `Array(passage)` for each token index in `0..<sequenceLength`.
+        public let passageCharOffsets: [(start: Int, end: Int)?]
+    }
+
+    private func viterbiSegmentWithOffsets(
+        _ wordChars: [Character],
+        wordStart: Int
+    ) -> [(id: Int32, start: Int, end: Int)] {
+        let wordEnd = wordStart + wordChars.count
+        var segChars: [Character] = [Self.metaspace]
+        segChars.append(contentsOf: wordChars)
+        let wholeStr = String(segChars)
+        if let whole = lookupPiece(wholeStr) {
+            return [(whole.id, wordStart, wordEnd)]
+        }
+
+        let n = segChars.count
+        let negInf: Float = -1e9
+        var bestScore = [Float](repeating: negInf, count: n + 1)
+        var backStart = [Int](repeating: 0, count: n + 1)
+        var backId = [Int32](repeating: unkId, count: n + 1)
+        bestScore[0] = 0.0
+
+        for i in 0..<n {
+            let baseScore = bestScore[i]
+            if baseScore <= negInf * 0.5 { continue }
+            var matchedAny = false
+            let maxEnd = min(n, i + maxPieceChars)
+            var candidate = String()
+            candidate.reserveCapacity(maxEnd - i)
+
+            for j in (i + 1)...maxEnd {
+                candidate.append(segChars[j - 1])
+                if let entry = lookupPiece(candidate) {
+                    matchedAny = true
+                    let candScore = baseScore + entry.score
+                    if candScore > bestScore[j] {
+                        bestScore[j] = candScore
+                        backStart[j] = i
+                        backId[j] = entry.id
+                    }
+                }
+            }
+            if !matchedAny {
+                let unkScore = baseScore - 100.0
+                if unkScore > bestScore[i + 1] {
+                    bestScore[i + 1] = unkScore
+                    backStart[i + 1] = i
+                    backId[i + 1] = unkId
+                }
+            }
+        }
+
+        var rev: [(id: Int32, start: Int, end: Int)] = []
+        var cur = n
+        while cur > 0 {
+            let id = backId[cur]
+            let prev = backStart[cur]
+            // Position 0 in segChars is the synthetic leading metaspace `▁`, so char indices shift by -1.
+            let cStart = wordStart + max(0, prev - 1)
+            let cEnd = wordStart + max(0, cur - 1)
+            let safeEnd = max(min(wordEnd, cEnd), min(wordEnd, cStart + 1))
+            let safeStart = min(cStart, safeEnd)
+            if id == unkId, let last = rev.last, last.id == unkId {
+                rev[rev.count - 1] = (unkId, safeStart, last.end)
+            } else {
+                rev.append((id, safeStart, safeEnd))
+            }
+            cur = prev
+        }
+        return rev.reversed()
+    }
+
+    /// XLM-RoBERTa QA pair encoding (`<s> query </s> </s> passage </s> <pad>...`) preserving exact character offsets
+    /// into `passage` for verbatim multilingual span extraction (P1(c), 1c).
+    public func encodePairForQA(
+        query: String,
+        passage: String,
+        bucketLengths: [Int] = [96, 160, 256]
+    ) -> QAPairEncoding {
+        let maxLen = bucketLengths.last ?? 256
+        let maxQueryTokens = min(72, maxLen / 3)
+        let qTokens = tokenizeToIds(query, maxTokens: maxQueryTokens)
+        let passageBudget = max(16, maxLen - 4 - qTokens.count)
+
+        let pChars = Array(passage)
+        var pTokens: [(id: Int32, start: Int, end: Int)] = []
+        pTokens.reserveCapacity(min(passageBudget, pChars.count / 2 + 8))
+
+        var i = 0
+        while i < pChars.count && pTokens.count < passageBudget {
+            while i < pChars.count && pChars[i].isWhitespace { i += 1 }
+            if i >= pChars.count { break }
+            let wStart = i
+            while i < pChars.count && !pChars[i].isWhitespace { i += 1 }
+            let wordSlice = Array(pChars[wStart..<i])
+            let segs = viterbiSegmentWithOffsets(wordSlice, wordStart: wStart)
+            for s in segs {
+                if pTokens.count >= passageBudget { break }
+                pTokens.append(s)
+            }
+        }
+
+        let needed = qTokens.count + pTokens.count + 4
+        let seqLen = bucketLengths.first(where: { $0 >= needed }) ?? maxLen
+
+        var inputIds = [Int32](repeating: padId, count: seqLen)
+        var attentionMask = [Int32](repeating: 0, count: seqLen)
+        var offsets = [(start: Int, end: Int)?](repeating: nil, count: seqLen)
+
+        var pos = 0
+        inputIds[pos] = bosId
+        attentionMask[pos] = 1
+        pos += 1
+
+        let qCopy = min(qTokens.count, max(0, seqLen - 4))
+        for k in 0..<qCopy {
+            inputIds[pos] = qTokens[k]
+            attentionMask[pos] = 1
+            pos += 1
+        }
+
+        // XLM-R double separator `</s> </s>`
+        inputIds[pos] = eosId
+        attentionMask[pos] = 1
+        pos += 1
+        inputIds[pos] = eosId
+        attentionMask[pos] = 1
+        pos += 1
+
+        let passageStart = pos
+        let pCopy = min(pTokens.count, max(0, seqLen - pos - 1))
+        for k in 0..<pCopy {
+            inputIds[pos] = pTokens[k].id
+            attentionMask[pos] = 1
+            offsets[pos] = (pTokens[k].start, pTokens[k].end)
+            pos += 1
+        }
+        let passageEnd = pos
+
+        if pos < seqLen {
+            inputIds[pos] = eosId
+            attentionMask[pos] = 1
+        }
+
+        return QAPairEncoding(
+            inputIds: inputIds,
+            attentionMask: attentionMask,
+            sequenceLength: seqLen,
+            passageTokenStart: passageStart,
+            passageTokenEnd: passageEnd,
+            passageCharOffsets: offsets
+        )
     }
 }

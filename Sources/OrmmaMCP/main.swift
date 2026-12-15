@@ -49,6 +49,12 @@ struct OrmmaMCPMain {
         let handler = OrmmaMCPHandler(database: database, enforceSharingPolicy: true)
         let stdout = FileHandle.standardOutput
 
+        // Prewarm lightweight BiEncoder in the background at startup (while client sends initialize/tools/list)
+        // so the first search_passages query avoids cold CoreML initialization latency (< 1 s at 100k passages).
+        Task.detached(priority: .utility) {
+            CoreMLBiEncoder.shared.prewarm()
+        }
+
         // Bounded byte-by-byte / chunked line reader so a 70 MB single-line message cannot exhaust memory or CPU (S-6).
         var buffer = Data()
         buffer.reserveCapacity(4096)

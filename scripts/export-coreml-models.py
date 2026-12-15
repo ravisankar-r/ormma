@@ -244,9 +244,12 @@ def export_bi_encoder(out_dir: Path):
     with torch.no_grad():
         traced = torch.jit.trace(body, (sample_emb, sample_mask, sample_pos))
 
-    buckets = [32, 64, 128, 192, 256]
-    s_emb = ct.EnumeratedShapes([[1, b, 384] for b in buckets], default=[1, 128, 384])
-    s_id = ct.EnumeratedShapes([[1, b] for b in buckets], default=[1, 128])
+    shapes = [
+        (1, 24), (1, 48), (1, 96), (1, 160), (1, 256),
+        (8, 48), (8, 96), (8, 160),
+    ]
+    s_emb = ct.EnumeratedShapes([[b, l, 384] for (b, l) in shapes], default=[1, 96, 384])
+    s_id = ct.EnumeratedShapes([[b, l] for (b, l) in shapes], default=[1, 96])
     mlmodel = ct.convert(
         traced,
         convert_to="mlprogram",
@@ -275,7 +278,7 @@ def export_bi_encoder(out_dir: Path):
         "query: What is the monthly membership fee?",
         "passage: Die monatliche Gebühr beträgt 145 EUR und wird zum Monatsanfang abgebucht.",
     ]:
-        enc = tokenizer(txt, padding="max_length", truncation=True, max_length=64, return_tensors="pt")
+        enc = tokenizer(txt, padding="max_length", truncation=True, max_length=48, return_tensors="pt")
         with torch.no_grad():
             h = base_model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).last_hidden_state
             m = enc["attention_mask"].unsqueeze(-1).float()
@@ -465,7 +468,7 @@ def emit_integrity_swift(out_dir: Path) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--qa-model", choices=["minilm", "xlmr", "both"], default="minilm")
+    parser.add_argument("--qa-model", choices=["minilm", "xlmr", "both"], default="xlmr")
     parser.add_argument("--keep-legacy-ce", action="store_true", help="Keep legacy OrmmaCrossEncoder files instead of removing them")
     args = parser.parse_args()
 
@@ -491,6 +494,9 @@ def main():
     if args.qa_model in ("minilm", "both"):
         export_minilm_qa(OUT_DIR)
     if args.qa_model == "xlmr":
+        old_qa_vocab = OUT_DIR / "qa_vocab.txt"
+        if old_qa_vocab.exists():
+            old_qa_vocab.unlink()
         export_xlmr_qa(OUT_DIR)
     elif args.qa_model == "both":
         xlmr_dir = Path("/tmp/ormma-qa-xlmr")
@@ -512,16 +518,21 @@ def main():
             "dimension": 384,
             "multilingual": True,
             "quantization": "int8_weights_emb4",
-            "enumerated_lengths": [32, 64, 128, 192, 256],
+            "enumerated_lengths": [24, 48, 96, 160, 256],
+            "batch_lengths": [48, 96, 160],
             "model_size_mb": dir_size_mb(OUT_DIR / "OrmmaBiEncoder.mlmodelc"),
             "embeddings_size_mb": dir_size_mb(OUT_DIR / "OrmmaBiEncoder.emb4"),
         },
         "qa_reader": {
             "source": MINILM_QA_ID if args.qa_model != "xlmr" else XLMR_QA_ID,
             "file": "OrmmaQAReader.mlmodelc",
+            "embeddings_file": "OrmmaQAReader.emb4" if args.qa_model == "xlmr" else None,
             "vocab_file": "qa_vocab.txt" if args.qa_model != "xlmr" else "spm_vocab.bin",
-            "quantization": "int8_weights",
+            "multilingual": args.qa_model == "xlmr",
+            "quantization": "int8_weights_emb4" if args.qa_model == "xlmr" else "int8_weights",
+            "enumerated_lengths": [96, 160, 256] if args.qa_model == "xlmr" else [96, 160, 256, 384],
             "model_size_mb": dir_size_mb(OUT_DIR / "OrmmaQAReader.mlmodelc"),
+            "embeddings_size_mb": dir_size_mb(OUT_DIR / "OrmmaQAReader.emb4") if args.qa_model == "xlmr" else 0.0,
         },
         "total_size_mb": total_mb,
         "sha256_files": len(hashes),

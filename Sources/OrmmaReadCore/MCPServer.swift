@@ -229,22 +229,17 @@ public actor OrmmaMCPHandler {
         switch toolName {
         case "ask_library":
             guard let question = args["question"] as? String else {
-                return toolError("Parameter 'question' (string) is required.")
+                throw MCPError.invalidParams("Parameter 'question' (string) is required.")
             }
             let cleanedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanedQuestion.isEmpty else {
-                return toolError("Parameter 'question' must not be empty.")
+                throw MCPError.invalidParams("Parameter 'question' must not be empty.")
             }
             guard cleanedQuestion.count <= Self.maxQueryCharacters else {
-                return toolError("Parameter 'question' exceeds maximum length of \(Self.maxQueryCharacters) characters.")
+                throw MCPError.invalidParams("Parameter 'question' exceeds maximum length of \(Self.maxQueryCharacters) characters.")
             }
 
-            let kindFilter: SourceKind?
-            do {
-                kindFilter = try parseSourceKind(from: args)
-            } catch MCPError.invalidParams(let msg) {
-                return toolError(msg)
-            }
+            let kindFilter = try parseSourceKind(from: args)
 
             let folderIdFilter = resolveFolderId(from: args, in: sharedFolders)
             if args["folder"] != nil && folderIdFilter == nil {
@@ -368,24 +363,18 @@ public actor OrmmaMCPHandler {
 
         case "search_passages":
             guard let query = args["query"] as? String else {
-                return toolError("Parameter 'query' (string) is required.")
+                throw MCPError.invalidParams("Parameter 'query' (string) is required.")
             }
             let cleanedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanedQuery.isEmpty else {
-                return toolError("Parameter 'query' must not be empty.")
+                throw MCPError.invalidParams("Parameter 'query' must not be empty.")
             }
             guard cleanedQuery.count <= Self.maxQueryCharacters else {
-                return toolError("Parameter 'query' exceeds maximum length of \(Self.maxQueryCharacters) characters.")
+                throw MCPError.invalidParams("Parameter 'query' exceeds maximum length of \(Self.maxQueryCharacters) characters.")
             }
 
-            let kindFilter: SourceKind?
-            let limit: Int
-            do {
-                kindFilter = try parseSourceKind(from: args)
-                limit = try parseOptionalInt(from: args, key: "limit", defaultValue: 6, range: 1...12)
-            } catch MCPError.invalidParams(let msg) {
-                return toolError(msg)
-            }
+            let kindFilter = try parseSourceKind(from: args)
+            let limit = try parseOptionalInt(from: args, key: "limit", defaultValue: 6, range: 1...12)
 
             let folderIdFilter = resolveFolderId(from: args, in: sharedFolders)
             if args["folder"] != nil && folderIdFilter == nil {
@@ -456,14 +445,8 @@ public actor OrmmaMCPHandler {
             ])
 
         case "read_passage":
-            let cid: Int64
-            let window: Int
-            do {
-                cid = try parseRequiredInt64(from: args, key: "chunk_id")
-                window = try parseOptionalInt(from: args, key: "window", defaultValue: 1, range: 0...2)
-            } catch MCPError.invalidParams(let msg) {
-                return toolError(msg)
-            }
+            let cid = try parseRequiredInt64(from: args, key: "chunk_id")
+            let window = try parseOptionalInt(from: args, key: "window", defaultValue: 1, range: 0...2)
 
             // Session-scoped authorization (P-1): clients may only expand chunk_ids returned in THIS session.
             guard sessionAllowedChunkIds.contains(cid) else {
@@ -526,10 +509,14 @@ public actor OrmmaMCPHandler {
 
             let scoped = try await database.fetchScopedStats(allowedFolderIds: allowedFolderIds)
             let latestIndexed = sharedFolders.compactMap(\.lastIndexedAt).max()
+            let coverage = await buildUnsearchableCoverage(sharedFolders: sharedFolders)
             var payload: [String: Any] = [
                 "shared_folder_count": sharedFolders.count,
                 "shared_document_count": scoped.documentCount,
                 "shared_chunk_count": scoped.chunkCount,
+                "unsearchable_file_count": coverage.total,
+                "audio_unsearchable_count": coverage.audioCount,
+                "unsearchable_files": coverage.items,
                 "folders": folderItems
             ]
             if let latestIndexed {
@@ -569,9 +556,13 @@ public actor OrmmaMCPHandler {
         let allowedIds: Set<Int64>? = enforceSharingPolicy ? Set(sharedFolders.map(\.id)) : nil
         let scoped = try await database.fetchScopedStats(allowedFolderIds: allowedIds)
 
+        let coverage = await buildUnsearchableCoverage(sharedFolders: sharedFolders)
         let payload: [String: Any] = [
             "shared_document_count": scoped.documentCount,
             "shared_chunk_count": scoped.chunkCount,
+            "unsearchable_file_count": coverage.total,
+            "audio_unsearchable_count": coverage.audioCount,
+            "unsearchable_files": coverage.items,
             "folders": sharedFolders.map { ["name": $0.displayName, "documents": $0.documentCount] }
         ]
         recordAudit(tool: "resources/read", query: uri, files: [], allowed: true)
@@ -604,6 +595,35 @@ public actor OrmmaMCPHandler {
         case .presentation: return "presentation"
         case .image: return "image_ocr"
         }
+    }
+
+    private func buildUnsearchableCoverage(sharedFolders: [IndexedFolder]) async -> (total: Int, audioCount: Int, items: [[String: Any]]) {
+        guard !sharedFolders.isEmpty else { return (0, 0, []) }
+        let sharedIds = Set(sharedFolders.map(\.id))
+        let allStatuses = (try? await database.listFileStatuses(limit: 2_000)) ?? []
+        let unsearchable = allStatuses.filter { entry in
+            sharedIds.contains(entry.folderId)
+                && entry.status != .indexed
+                && entry.status != .truncated
+                && entry.status != .inProgress
+        }
+        var audioCount = 0
+        var items: [[String: Any]] = []
+        items.reserveCapacity(min(50, unsearchable.count))
+        for entry in unsearchable {
+            let ext = URL(fileURLWithPath: entry.fileName).pathExtension.lowercased()
+            let isAudio = SourceKind.isAudioExtension(ext)
+            if isAudio { audioCount += 1 }
+            if items.count < 50 {
+                items.append([
+                    "relative_path": relativeDisplayPath(for: entry.path, folders: sharedFolders),
+                    "status": "not_searchable",
+                    "reason_code": entry.status.rawValue,
+                    "detail": entry.detail ?? (isAudio ? "Not searchable: audio transcription is disabled" : "Not searchable")
+                ])
+            }
+        }
+        return (unsearchable.count, audioCount, items)
     }
 
     private func relativeDisplayPath(for fullPath: String, folders: [IndexedFolder]) -> String {

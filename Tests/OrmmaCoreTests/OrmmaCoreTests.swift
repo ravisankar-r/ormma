@@ -503,16 +503,24 @@ final class OrmmaCoreTests: XCTestCase {
         let badErr = try XCTUnwrap(badCallJSON["error"] as? [String: Any])
         XCTAssertEqual(badErr["code"] as? Int, -32602)
 
-        // 4. Invalid source_kind, string limit, huge query, and 1e300 chunk_id return errors (S-6)
+        // 4. Invalid source_kind, string limit, huge query, and 1e300 chunk_id return JSON-RPC -32602 errors (S-6, SEC-10)
         let badKindReq = Data(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_passages","arguments":{"query":"kyoto","source_kind":"video"}}}"#.utf8)
         let badKindData = await handler.handleMessageData(badKindReq)
-        let badKindText = String(data: try XCTUnwrap(badKindData), encoding: .utf8) ?? ""
-        XCTAssertTrue(badKindText.contains(#""isError":true"#) || badKindText.contains(#""isError" : true"#))
+        let badKindJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(badKindData)) as? [String: Any])
+        let badKindErr = try XCTUnwrap(badKindJSON["error"] as? [String: Any], "Invalid source_kind must return JSON-RPC error")
+        XCTAssertEqual(badKindErr["code"] as? Int, -32602)
+
+        let badAskKindReq = Data(#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"ask_library","arguments":{"question":"kyoto","source_kind":"bogus"}}}"#.utf8)
+        let badAskKindData = await handler.handleMessageData(badAskKindReq)
+        let badAskKindJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(badAskKindData)) as? [String: Any])
+        let badAskKindErr = try XCTUnwrap(badAskKindJSON["error"] as? [String: Any], "Invalid source_kind in ask_library must return JSON-RPC error")
+        XCTAssertEqual(badAskKindErr["code"] as? Int, -32602)
 
         let badLimitReq = Data(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_passages","arguments":{"query":"kyoto","limit":"2"}}}"#.utf8)
         let badLimitData = await handler.handleMessageData(badLimitReq)
-        let badLimitText = String(data: try XCTUnwrap(badLimitData), encoding: .utf8) ?? ""
-        XCTAssertTrue(badLimitText.contains(#""isError":true"#) || badLimitText.contains(#""isError" : true"#))
+        let badLimitJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(badLimitData)) as? [String: Any])
+        let badLimitErr = try XCTUnwrap(badLimitJSON["error"] as? [String: Any])
+        XCTAssertEqual(badLimitErr["code"] as? Int, -32602)
 
         let hugeChunkIdReq = Data(#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"read_passage","arguments":{"chunk_id":1e300}}}"#.utf8)
         let hugeChunkData = await handler.handleMessageData(hugeChunkIdReq)
@@ -2505,6 +2513,71 @@ final class OrmmaCoreTests: XCTestCase {
         let passages = payload?["passages"] as? [[String: Any]] ?? []
         XCTAssertFalse(passages.isEmpty, "P2: Refusal must return top retrieved unverified passages instead of throwing them away")
         XCTAssertEqual(passages.first?["verified"] as? Bool, false)
+    }
+
+    /// Verifies multilingual XLM-R SQuAD2 QA, strict year/version near-miss rejection, partial multi-part reporting,
+    /// bare numeric answers, and audio `not_searchable` coverage in MCP `list_sources` (1b, 1c, 1d, 1f, 1g).
+    func testMultilingualQAPeriodStrictnessAndAudioCoverage() async throws {
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ormma-v2-multi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        try """
+        # Mietvertrag 2026
+        Die monatliche Gebühr beträgt 145 EUR, fällig am 1. jedes Monats.
+        """.write(to: workDir.appendingPathComponent("vertrag-de.md"), atomically: true, encoding: .utf8)
+
+        try """
+        # Release Metrics v2
+        Max retries: 7
+        Audit year: 2024
+        Annual compliance fee: $1,200
+        """.write(to: workDir.appendingPathComponent("metrics-v2.md"), atomically: true, encoding: .utf8)
+
+        try Data([0x00, 0x01, 0x02]).write(to: workDir.appendingPathComponent("standup-notes.m4a"))
+
+        let dbPath = tempDir.appendingPathComponent("multi-\(UUID().uuidString).sqlite").path
+        let db = try OrmmaDatabase(path: dbPath)
+        let folder = try await db.addFolder(path: workDir.path)
+        try await db.setFolderMCPShared(id: folder.id, shared: true)
+        let indexer = LibraryIndexer(database: db)
+        _ = try await indexer.indexFolderWithSummary(folder)
+
+        let engine = AnswerEngine(database: db)
+
+        // 1c: German question answered natively by multilingual XLM-R QA reader
+        if CoreMLExtractiveQAReader.shared.isAvailable {
+            XCTAssertTrue(CoreMLExtractiveQAReader.shared.isMultilingual)
+            let deAns = try await engine.ask(question: "Wie hoch ist die monatliche Gebühr?", saveToHistory: false)
+            XCTAssertEqual(deAns.status, .answered)
+            XCTAssertTrue(deAns.answerText.contains("145"), "Expected 145 EUR in German answer, got: \(deAns.answerText)")
+        }
+
+        // 1d: Bare single-digit numeric value answer
+        let numAns = try await engine.ask(question: "What is the max retries value in Release Metrics v2?", saveToHistory: false)
+        XCTAssertEqual(numAns.status, .answered)
+        XCTAssertTrue(numAns.answerText.contains("7"), "Expected bare number 7, got: \(numAns.answerText)")
+
+        // 1f: Strict year/version near-miss rejection (2026 vs 2024; v3 vs v2)
+        let wrongYear = try await engine.ask(question: "What was the 2026 annual compliance fee?", saveToHistory: false)
+        XCTAssertNotEqual(wrongYear.status, .answered, "Must not answer 2026 fee using 2024 record")
+
+        let wrongVersion = try await engine.ask(question: "What is the max retries value in Release Metrics v3?", saveToHistory: false)
+        XCTAssertNotEqual(wrongVersion.status, .answered, "Must not answer v3 using v2 record")
+
+        // 1g: Audio file reported clearly as not_searchable in MCP list_sources
+        let mcp = OrmmaMCPHandler(database: db, enforceSharingPolicy: true)
+        let listReq = Data(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_sources","arguments":{}}}"#.utf8)
+        let rawListResp = await mcp.handleMessageData(listReq)
+        let listResp = try XCTUnwrap(rawListResp)
+        let outer = try JSONSerialization.jsonObject(with: listResp) as? [String: Any]
+        let txt = ((outer?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+        let payload = try JSONSerialization.jsonObject(with: Data((txt ?? "{}").utf8)) as? [String: Any]
+        XCTAssertEqual(payload?["audio_unsearchable_count"] as? Int, 1)
+        XCTAssertEqual(payload?["unsearchable_file_count"] as? Int, 1)
+        let unsearchable = payload?["unsearchable_files"] as? [[String: Any]] ?? []
+        XCTAssertEqual(unsearchable.first?["status"] as? String, "not_searchable")
     }
 }
 

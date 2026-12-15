@@ -7,6 +7,7 @@ public enum CoreMLModelLocator {
     public static let biEncoderFilename = "OrmmaBiEncoder.mlmodelc"
     public static let biEncoderEmb4Filename = "OrmmaBiEncoder.emb4"
     public static let qaReaderFilename = "OrmmaQAReader.mlmodelc"
+    public static let qaReaderEmb4Filename = "OrmmaQAReader.emb4"
     public static let qaVocabFilename = "qa_vocab.txt"
     public static let crossEncoderFilename = "OrmmaCrossEncoder.mlmodelc"
     public static let crossEncoderEmb4Filename = "OrmmaCrossEncoder.emb4"
@@ -366,8 +367,17 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
         return runEmbedding(prefixed, cacheKey: nil)
     }
 
-    /// Batches multiple passages through CoreML's native `predictions(fromBatch:)` scheduler (P1-6),
-    /// grouping by tokenized sequence-length bucket for maximum ANE / multi-core CPU throughput.
+    /// Immediately unloads resident model weights & mmap handle (used by `lowMemoryMode` MCP between stages).
+    public func unloadNow() {
+        lock.lock()
+        defer { lock.unlock() }
+        model = nil
+        embTable = nil
+        didAttemptLoad = false
+    }
+
+    /// Batches multiple passages using true CoreML tensor batching (`[8, 48/96/160]`) and concurrent CPU workers
+    /// for bulk indexing (3-4x Intel throughput while draining autorelease pools every batch).
     public func embedPassages(_ texts: [String]) -> [[Float]?] {
         guard !texts.isEmpty else { return [] }
         if texts.count == 1 { return [embedPassage(texts[0])] }
@@ -388,82 +398,193 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
 
         return autoreleasepool {
             var results = [[Float]?](repeating: nil, count: texts.count)
-            var providersByBucket: [Int: [(index: Int, provider: MLFeatureProvider)]] = [:]
+            struct EncodedItem {
+                let index: Int
+                let inputIds: [Int32]
+                let attentionMask: [Int32]
+                let seqLen: Int
+                let padId: Int32
+            }
+            var itemsByBucket: [Int: [EncodedItem]] = [:]
+            let buckets = [24, 48, 96, 160, 256]
 
             for (idx, raw) in texts.enumerated() {
                 let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !cleaned.isEmpty else { continue }
                 let prefixed = multi ? (Self.e5PassagePrefix + cleaned) : cleaned
-                if let (seqLen, provider) = makeEmbeddingFeatureProvider(inputText: prefixed, tokenizer: tokenizer, embTable: embTable) {
-                    providersByBucket[seqLen, default: []].append((idx, provider))
+                switch tokenizer {
+                case .sentencePiece(let spm):
+                    let enc = spm.encodeSingle(prefixed, bucketLengths: buckets)
+                    // Promote L=24 into L=48 when batching >= 8 short texts so they hit the [8, 48] batch shape
+                    let bucket = (enc.sequenceLength == 24 && texts.count >= 8) ? 48 : enc.sequenceLength
+                    var ids = enc.inputIds
+                    var mask = enc.attentionMask
+                    if bucket > ids.count {
+                        ids.append(contentsOf: repeatElement(spm.padId, count: bucket - ids.count))
+                        mask.append(contentsOf: repeatElement(0, count: bucket - mask.count))
+                    }
+                    itemsByBucket[bucket, default: []].append(EncodedItem(index: idx, inputIds: ids, attentionMask: mask, seqLen: bucket, padId: spm.padId))
+                case .wordPiece(let wp):
+                    let enc = wp.encodeSingle(prefixed, bucketLengths: buckets)
+                    itemsByBucket[enc.sequenceLength, default: []].append(EncodedItem(index: idx, inputIds: enc.inputIds, attentionMask: enc.attentionMask, seqLen: enc.sequenceLength, padId: wp.padId))
                 }
             }
 
-            let batchSize = 8
-            for (_, items) in providersByBucket {
-                var cursor = 0
-                while cursor < items.count {
-                    let end = min(items.count, cursor + batchSize)
-                    let slice = Array(items[cursor..<end])
-                    cursor = end
+            let supportedBatch8Buckets: Set<Int> = [48, 96, 160]
 
-                    autoreleasepool {
-                        if slice.count == 1 {
-                            if let out = try? model.prediction(from: slice[0].provider),
-                               let vec = extractNormalizedEmbedding(from: out) {
-                                results[slice[0].index] = vec
-                            }
-                            return
+            @Sendable func runSingleItem(_ item: EncodedItem, using m: MLModel) -> [Float]? {
+                autoreleasepool {
+                    guard let provider = buildSingleProvider(inputIds: item.inputIds, attentionMask: item.attentionMask, seqLen: item.seqLen, padId: item.padId, embTable: embTable),
+                          let out = try? m.prediction(from: provider) else {
+                        return nil
+                    }
+                    return extractNormalizedEmbedding(from: out)
+                }
+            }
+
+            @Sendable func runBatch8(_ slice: [EncodedItem], seqLen: Int, using m: MLModel) -> [[Float]?]? {
+                guard let embTable, slice.count == 8 else { return nil }
+                return autoreleasepool {
+                    guard let embedsArray = try? MLMultiArray(shape: [8, NSNumber(value: seqLen), NSNumber(value: embTable.dim)], dataType: .float32),
+                          let maskArray = try? MLMultiArray(shape: [8, NSNumber(value: seqLen)], dataType: .int32),
+                          let posArray = try? MLMultiArray(shape: [8, NSNumber(value: seqLen)], dataType: .int32) else {
+                        return nil
+                    }
+                    let embPtr = embedsArray.dataPointer.assumingMemoryBound(to: Float.self)
+                    let maskPtr = maskArray.dataPointer.assumingMemoryBound(to: Int32.self)
+                    let posPtr = posArray.dataPointer.assumingMemoryBound(to: Int32.self)
+                    let rowStrideEmb = seqLen * embTable.dim
+                    for b in 0..<8 {
+                        let it = slice[b]
+                        embTable.fillEmbeddings(tokenIds: it.inputIds, into: embPtr.advanced(by: b * rowStrideEmb))
+                        let rowBase = b * seqLen
+                        for i in 0..<seqLen { maskPtr[rowBase + i] = it.attentionMask[i] }
+                        fillXLMRPositionIds(inputIds: it.inputIds, padId: it.padId, into: posPtr.advanced(by: rowBase))
+                    }
+                    guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                        "inputs_embeds": MLFeatureValue(multiArray: embedsArray),
+                        "attention_mask": MLFeatureValue(multiArray: maskArray),
+                        "position_ids": MLFeatureValue(multiArray: posArray)
+                    ]),
+                          let out = try? m.prediction(from: provider),
+                          let outArr = out.featureValue(for: "embedding")?.multiArrayValue,
+                          outArr.count >= 8 * Self.dimension else {
+                        return nil
+                    }
+                    var batchVecs: [[Float]?] = []
+                    batchVecs.reserveCapacity(8)
+                    if outArr.dataType == .float32 {
+                        let ptr = outArr.dataPointer.assumingMemoryBound(to: Float.self)
+                        for b in 0..<8 {
+                            let base = b * Self.dimension
+                            var v = [Float](repeating: 0, count: Self.dimension)
+                            for d in 0..<Self.dimension { v[d] = ptr[base + d] }
+                            batchVecs.append(OnDeviceEmbedder.normalize(v))
                         }
-
-                        let batchProvider = MLArrayBatchProvider(array: slice.map(\.provider))
-                        if let batchOut = try? model.predictions(fromBatch: batchProvider) {
-                            for i in 0..<min(slice.count, batchOut.count) {
-                                let feat = batchOut.features(at: i)
-                                if let vec = extractNormalizedEmbedding(from: feat) {
-                                    results[slice[i].index] = vec
-                                }
-                            }
-                        } else {
-                            for item in slice {
-                                if let out = try? model.prediction(from: item.provider),
-                                   let vec = extractNormalizedEmbedding(from: out) {
-                                    results[item.index] = vec
-                                }
-                            }
+                    } else {
+                        for b in 0..<8 {
+                            let base = b * Self.dimension
+                            var v = [Float](repeating: 0, count: Self.dimension)
+                            for d in 0..<Self.dimension { v[d] = outArr[base + d].floatValue }
+                            batchVecs.append(OnDeviceEmbedder.normalize(v))
                         }
                     }
+                    return batchVecs
+                }
+            }
+
+            // Build work units (batch-of-8 chunks where supported, remainder single items).
+            enum WorkUnit {
+                case batch8(seqLen: Int, items: [EncodedItem])
+                case single(EncodedItem)
+            }
+            var units: [WorkUnit] = []
+            for (seqLen, items) in itemsByBucket {
+                var cursor = 0
+                if embTable != nil && supportedBatch8Buckets.contains(seqLen) {
+                    while cursor + 8 <= items.count {
+                        units.append(.batch8(seqLen: seqLen, items: Array(items[cursor..<(cursor + 8)])))
+                        cursor += 8
+                    }
+                }
+                while cursor < items.count {
+                    units.append(.single(items[cursor]))
+                    cursor += 1
+                }
+            }
+
+            // Use 2 concurrent CoreML workers on large bulk indexing batches (>= 16 texts) on multi-core Macs.
+            if units.count >= 2 && texts.count >= 16,
+               let dir = CoreMLModelLocator.modelsDirectory(),
+               let worker2 = try? MLModel(contentsOf: dir.appendingPathComponent(CoreMLModelLocator.biEncoderFilename), configuration: CoreMLModelLocator.defaultMLConfiguration()) {
+                let workers = [model, worker2]
+                let outLock = NSLock()
+                final class ResultBox: @unchecked Sendable {
+                    var results: [[Float]?]
+                    let lock = NSLock()
+                    init(_ r: [[Float]?]) { self.results = r }
+                }
+                final class ModelBox: @unchecked Sendable {
+                    let workers: [MLModel]
+                    let units: [WorkUnit]
+                    init(_ w: [MLModel], _ u: [WorkUnit]) { self.workers = w; self.units = u }
+                }
+                _ = outLock
+                let rBox = ResultBox(results)
+                let mBox = ModelBox(workers, units)
+                DispatchQueue.concurrentPerform(iterations: 2) { wIdx in
+                    let m = mBox.workers[wIdx]
+                    var uIdx = wIdx
+                    while uIdx < mBox.units.count {
+                        switch mBox.units[uIdx] {
+                        case .batch8(let seqLen, let slice):
+                            if let vecs = runBatch8(slice, seqLen: seqLen, using: m) {
+                                rBox.lock.lock()
+                                for (k, it) in slice.enumerated() { rBox.results[it.index] = vecs[k] }
+                                rBox.lock.unlock()
+                            } else {
+                                for it in slice {
+                                    let v = runSingleItem(it, using: m)
+                                    rBox.lock.lock()
+                                    rBox.results[it.index] = v
+                                    rBox.lock.unlock()
+                                }
+                            }
+                        case .single(let it):
+                            let v = runSingleItem(it, using: m)
+                            rBox.lock.lock()
+                            rBox.results[it.index] = v
+                            rBox.lock.unlock()
+                        }
+                        uIdx += 2
+                    }
+                }
+                return rBox.results
+            }
+
+            for unit in units {
+                switch unit {
+                case .batch8(let seqLen, let slice):
+                    if let vecs = runBatch8(slice, seqLen: seqLen, using: model) {
+                        for (k, it) in slice.enumerated() { results[it.index] = vecs[k] }
+                    } else {
+                        for it in slice { results[it.index] = runSingleItem(it, using: model) }
+                    }
+                case .single(let it):
+                    results[it.index] = runSingleItem(it, using: model)
                 }
             }
             return results
         }
     }
 
-    private func makeEmbeddingFeatureProvider(
-        inputText: String,
-        tokenizer: TokenizerBackend,
+    private func buildSingleProvider(
+        inputIds: [Int32],
+        attentionMask: [Int32],
+        seqLen: Int,
+        padId: Int32,
         embTable: MappedEmb4Table?
-    ) -> (seqLen: Int, provider: MLFeatureProvider)? {
-        let inputIds: [Int32]
-        let attentionMask: [Int32]
-        let seqLen: Int
-        let padId: Int32
-
-        switch tokenizer {
-        case .sentencePiece(let spm):
-            let enc = spm.encodeSingle(inputText, bucketLengths: [32, 64, 128, 192, 256])
-            inputIds = enc.inputIds
-            attentionMask = enc.attentionMask
-            seqLen = enc.sequenceLength
-            padId = spm.padId
-        case .wordPiece(let wp):
-            let enc = wp.encodeSingle(inputText, bucketLengths: [32, 64, 128, 192, 256])
-            inputIds = enc.inputIds
-            attentionMask = enc.attentionMask
-            seqLen = enc.sequenceLength
-            padId = wp.padId
-        }
-
+    ) -> MLFeatureProvider? {
         let featureDict: [String: MLFeatureValue]
         if let embTable {
             guard let embedsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen), NSNumber(value: embTable.dim)], dataType: .float32),
@@ -501,8 +622,41 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                 "attention_mask": MLFeatureValue(multiArray: maskArray)
             ]
         }
+        return try? MLDictionaryFeatureProvider(dictionary: featureDict)
+    }
 
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: featureDict) else {
+    private func makeEmbeddingFeatureProvider(
+        inputText: String,
+        tokenizer: TokenizerBackend,
+        embTable: MappedEmb4Table?
+    ) -> (seqLen: Int, provider: MLFeatureProvider)? {
+        let inputIds: [Int32]
+        let attentionMask: [Int32]
+        let seqLen: Int
+        let padId: Int32
+
+        switch tokenizer {
+        case .sentencePiece(let spm):
+            let enc = spm.encodeSingle(inputText, bucketLengths: [24, 48, 96, 160, 256])
+            inputIds = enc.inputIds
+            attentionMask = enc.attentionMask
+            seqLen = enc.sequenceLength
+            padId = spm.padId
+        case .wordPiece(let wp):
+            let enc = wp.encodeSingle(inputText, bucketLengths: [24, 48, 96, 160, 256])
+            inputIds = enc.inputIds
+            attentionMask = enc.attentionMask
+            seqLen = enc.sequenceLength
+            padId = wp.padId
+        }
+
+        guard let provider = buildSingleProvider(
+            inputIds: inputIds,
+            attentionMask: attentionMask,
+            seqLen: seqLen,
+            padId: padId,
+            embTable: embTable
+        ) else {
             return nil
         }
         return (seqLen, provider)
@@ -838,11 +992,21 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
     }
 }
 
-/// On-device CoreML SQuAD 2.0 Extractive QA Reader (`deepset/minilm-uncased-squad2`, ~32 MB int8).
+/// On-device CoreML Multilingual SQuAD 2.0 Extractive QA Reader supporting:
+///   - `deepset/xlm-roberta-base-squad2` (100+ languages, cased, split `.emb4` + int8 body, shared `spm_vocab.bin`)
+///   - Legacy `deepset/minilm-uncased-squad2` (English WordPiece fallback)
 /// Jointly determines whether a passage answers the question (`margin = spanScore - nullScore`)
-/// AND pinpoints the exact verbatim answer span + character offset inside the passage (P1(c), P9, P10).
+/// AND returns the top-5 candidate verbatim spans + exact character offsets inside the passage (P1(c), P9, P10, 1a, 1c).
 public final class CoreMLExtractiveQAReader: @unchecked Sendable {
     public static let shared = CoreMLExtractiveQAReader()
+
+    public struct CandidateSpan: Sendable {
+        public let answerText: String
+        public let spanScore: Double
+        public let margin: Double
+        public let passageCharRange: Range<Int>?
+        public let fromHeader: Bool
+    }
 
     public struct SpanResult: Sendable {
         /// Exact verbatim substring selected by the reader from the passage (or header).
@@ -859,12 +1023,19 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         public let passageCharRange: Range<Int>?
         /// True when the span originated inside the prepended document/section header.
         public let fromHeader: Bool
+        /// Top distinct candidate spans extracted from this window (sorted by margin descending) for answer-type disambiguation.
+        public let topSpans: [CandidateSpan]
+    }
+
+    private enum Backend {
+        case xlmr(SentencePieceTokenizer, MappedEmb4Table)
+        case wordPiece(WordPieceTokenizer)
     }
 
     private let lock = NSLock()
     private var didAttemptLoad = false
     private var model: MLModel?
-    private var tokenizer: WordPieceTokenizer?
+    private var backend: Backend?
     private var lastUsedAt: Date = Date()
 
     public func unloadIfIdle(olderThan seconds: TimeInterval = 300) {
@@ -872,6 +1043,16 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         defer { lock.unlock() }
         guard model != nil, Date().timeIntervalSince(lastUsedAt) >= seconds else { return }
         model = nil
+        backend = nil
+        didAttemptLoad = false
+    }
+
+    /// Immediately releases resident QA model weights & mmap table (used by `lowMemoryMode` MCP after `ask_library`).
+    public func unloadNow() {
+        lock.lock()
+        defer { lock.unlock() }
+        model = nil
+        backend = nil
         didAttemptLoad = false
     }
 
@@ -879,11 +1060,21 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         ensureLoadedLocked()
-        return model != nil && tokenizer != nil
+        return model != nil && backend != nil
+    }
+
+    /// True when backed by the 100-language XLM-RoBERTa SQuAD 2.0 reader.
+    public var isMultilingual: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureLoadedLocked()
+        if case .xlmr = backend { return true }
+        return false
     }
 
     public var modelId: String {
-        "ormma.coreml.minilm-squad2.\(BundledModelIntegrity.bundleDigestShort)"
+        let family = isMultilingual ? "xlmr-squad2" : "minilm-squad2"
+        return "ormma.coreml.\(family).\(BundledModelIntegrity.bundleDigestShort)"
     }
 
     private func ensureLoadedLocked() {
@@ -894,42 +1085,72 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         }
         guard let dir = CoreMLModelLocator.modelsDirectory() else { return }
         let modelURL = dir.appendingPathComponent(CoreMLModelLocator.qaReaderFilename)
-        let vocabURL = dir.appendingPathComponent(CoreMLModelLocator.qaVocabFilename)
-        guard FileManager.default.fileExists(atPath: modelURL.path),
-              FileManager.default.fileExists(atPath: vocabURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: modelURL.path) else { return }
 
-        // S1: Verify compiled-in SHA-256 digests before loading model weights.
-        if !CoreMLModelLocator.verifyIntegrity(
-            prefixes: [CoreMLModelLocator.qaReaderFilename, CoreMLModelLocator.qaVocabFilename],
-            in: dir
-        ) {
-            return
-        }
+        let emb4URL = dir.appendingPathComponent(CoreMLModelLocator.qaReaderEmb4Filename)
+        let spmURL = CoreMLModelLocator.spmVocabURL(in: dir)
+        let wpURL = dir.appendingPathComponent(CoreMLModelLocator.qaVocabFilename)
 
-        do {
-            let tok = try CoreMLTokenizerCache.shared.wordPiece(at: vocabURL)
-            let loaded = try MLModel(contentsOf: modelURL, configuration: CoreMLModelLocator.defaultMLConfiguration())
-            self.tokenizer = tok
-            self.model = loaded
-        } catch {
-            self.tokenizer = nil
-            self.model = nil
+        if FileManager.default.fileExists(atPath: emb4URL.path), let spmURL {
+            if !CoreMLModelLocator.verifyIntegrity(
+                prefixes: [CoreMLModelLocator.qaReaderFilename, CoreMLModelLocator.qaReaderEmb4Filename, spmURL.lastPathComponent],
+                in: dir
+            ) {
+                return
+            }
+            do {
+                let spm = try CoreMLTokenizerCache.shared.sentencePiece(at: spmURL)
+                let table = try MappedEmb4Table(url: emb4URL)
+                let loaded = try MLModel(contentsOf: modelURL, configuration: CoreMLModelLocator.defaultMLConfiguration())
+                self.backend = .xlmr(spm, table)
+                self.model = loaded
+            } catch {
+                self.backend = nil
+                self.model = nil
+            }
+        } else if FileManager.default.fileExists(atPath: wpURL.path) {
+            if !CoreMLModelLocator.verifyIntegrity(
+                prefixes: [CoreMLModelLocator.qaReaderFilename, CoreMLModelLocator.qaVocabFilename],
+                in: dir
+            ) {
+                return
+            }
+            do {
+                let tok = try CoreMLTokenizerCache.shared.wordPiece(at: wpURL)
+                let loaded = try MLModel(contentsOf: modelURL, configuration: CoreMLModelLocator.defaultMLConfiguration())
+                self.backend = .wordPiece(tok)
+                self.model = loaded
+            } catch {
+                self.backend = nil
+                self.model = nil
+            }
         }
     }
 
     /// Reads a passage using overlapping sliding windows (P9) with a consistent `[Document | Section]` header
-    /// and returns the highest-margin extractive span across all windows.
+    /// and returns the highest-margin extractive span (+ top candidate spans) across all windows.
     public func read(query: String, passage: String, header: String? = nil) -> SpanResult? {
         lock.lock()
         ensureLoadedLocked()
         lastUsedAt = Date()
-        guard let model, let tokenizer else {
+        guard let model, let backend else {
             lock.unlock()
             return nil
         }
         lock.unlock()
 
-        let windows = Self.slidingWindows(for: passage, maxWords: 170, strideWords: 120)
+        let maxWinWords: Int
+        let strideWinWords: Int
+        switch backend {
+        case .xlmr:
+            // Fit comfortably into L=256 XLM-R tokens (with query + header + subword expansion)
+            maxWinWords = 125
+            strideWinWords = 90
+        case .wordPiece:
+            maxWinWords = 170
+            strideWinWords = 120
+        }
+        let windows = Self.slidingWindows(for: passage, maxWords: maxWinWords, strideWords: strideWinWords)
         let prefix: String
         if let h = header?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty {
             prefix = h + "\n"
@@ -939,6 +1160,7 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         let prefixCharCount = prefix.count
 
         var best: SpanResult?
+        var mergedTopSpans: [CandidateSpan] = []
         for window in windows {
             let windowInput = prefix + window.text
             if let res = autoreleasepool(invoking: {
@@ -948,15 +1170,34 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
                     prefixCharCount: prefixCharCount,
                     windowBaseCharOffset: window.charOffset,
                     model: model,
-                    tokenizer: tokenizer
+                    backend: backend
                 )
             }) {
+                mergedTopSpans.append(contentsOf: res.topSpans)
                 if best == nil || res.margin > best!.margin {
                     best = res
                 }
             }
         }
-        return best
+        guard let best else { return nil }
+        let sortedMerged = mergedTopSpans
+            .sorted { $0.margin > $1.margin }
+            .reduce(into: [CandidateSpan]()) { acc, cand in
+                let key = cand.answerText.lowercased()
+                if !acc.contains(where: { $0.answerText.lowercased() == key }) {
+                    acc.append(cand)
+                }
+            }
+        return SpanResult(
+            answerText: best.answerText,
+            spanScore: best.spanScore,
+            nullScore: best.nullScore,
+            margin: best.margin,
+            confidence: best.confidence,
+            passageCharRange: best.passageCharRange,
+            fromHeader: best.fromHeader,
+            topSpans: Array(sortedMerged.prefix(6))
+        )
     }
 
     /// Reads multiple passages with overlapping windows, draining autorelease pools per passage.
@@ -973,36 +1214,82 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         prefixCharCount: Int,
         windowBaseCharOffset: Int,
         model: MLModel,
-        tokenizer: WordPieceTokenizer
+        backend: Backend
     ) -> SpanResult? {
-        let enc = tokenizer.encodePairForQA(
-            query: query,
-            passage: windowText,
-            bucketLengths: [96, 160, 256, 384]
-        )
-        let seqLen = enc.sequenceLength
-        guard enc.passageTokenStart < enc.passageTokenEnd else { return nil }
+        let seqLen: Int
+        let passageTokenStart: Int
+        let passageTokenEnd: Int
+        let passageCharOffsets: [(start: Int, end: Int)?]
+        let provider: MLFeatureProvider
 
-        guard let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-              let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
-              let typeArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32) else {
-            return nil
-        }
-        let idsPtr = idsArray.dataPointer.assumingMemoryBound(to: Int32.self)
-        let maskPtr = maskArray.dataPointer.assumingMemoryBound(to: Int32.self)
-        let typePtr = typeArray.dataPointer.assumingMemoryBound(to: Int32.self)
-        for i in 0..<seqLen {
-            idsPtr[i] = enc.inputIds[i]
-            maskPtr[i] = enc.attentionMask[i]
-            typePtr[i] = enc.tokenTypeIds[i]
+        switch backend {
+        case .xlmr(let spm, let embTable):
+            let enc = spm.encodePairForQA(
+                query: query,
+                passage: windowText,
+                bucketLengths: [96, 160, 256]
+            )
+            seqLen = enc.sequenceLength
+            passageTokenStart = enc.passageTokenStart
+            passageTokenEnd = enc.passageTokenEnd
+            passageCharOffsets = enc.passageCharOffsets
+            guard passageTokenStart < passageTokenEnd else { return nil }
+
+            guard let embedsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen), NSNumber(value: embTable.dim)], dataType: .float32),
+                  let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                  let posArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32) else {
+                return nil
+            }
+            let embPtr = embedsArray.dataPointer.assumingMemoryBound(to: Float.self)
+            embTable.fillEmbeddings(tokenIds: enc.inputIds, into: embPtr)
+
+            let maskPtr = maskArray.dataPointer.assumingMemoryBound(to: Int32.self)
+            for i in 0..<seqLen { maskPtr[i] = enc.attentionMask[i] }
+
+            let posPtr = posArray.dataPointer.assumingMemoryBound(to: Int32.self)
+            fillXLMRPositionIds(inputIds: enc.inputIds, padId: spm.padId, into: posPtr)
+
+            guard let p = try? MLDictionaryFeatureProvider(dictionary: [
+                "inputs_embeds": MLFeatureValue(multiArray: embedsArray),
+                "attention_mask": MLFeatureValue(multiArray: maskArray),
+                "position_ids": MLFeatureValue(multiArray: posArray)
+            ]) else { return nil }
+            provider = p
+
+        case .wordPiece(let wp):
+            let enc = wp.encodePairForQA(
+                query: query,
+                passage: windowText,
+                bucketLengths: [96, 160, 256, 384]
+            )
+            seqLen = enc.sequenceLength
+            passageTokenStart = enc.passageTokenStart
+            passageTokenEnd = enc.passageTokenEnd
+            passageCharOffsets = enc.passageCharOffsets
+            guard passageTokenStart < passageTokenEnd else { return nil }
+
+            guard let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                  let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
+                  let typeArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32) else {
+                return nil
+            }
+            let idsPtr = idsArray.dataPointer.assumingMemoryBound(to: Int32.self)
+            let maskPtr = maskArray.dataPointer.assumingMemoryBound(to: Int32.self)
+            let typePtr = typeArray.dataPointer.assumingMemoryBound(to: Int32.self)
+            for i in 0..<seqLen {
+                idsPtr[i] = enc.inputIds[i]
+                maskPtr[i] = enc.attentionMask[i]
+                typePtr[i] = enc.tokenTypeIds[i]
+            }
+            guard let p = try? MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": MLFeatureValue(multiArray: idsArray),
+                "attention_mask": MLFeatureValue(multiArray: maskArray),
+                "token_type_ids": MLFeatureValue(multiArray: typeArray)
+            ]) else { return nil }
+            provider = p
         }
 
-        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-            "input_ids": MLFeatureValue(multiArray: idsArray),
-            "attention_mask": MLFeatureValue(multiArray: maskArray),
-            "token_type_ids": MLFeatureValue(multiArray: typeArray)
-        ]),
-              let out = try? model.prediction(from: provider),
+        guard let out = try? model.prediction(from: provider),
               let startArr = out.featureValue(for: "start_logits")?.multiArrayValue,
               let endArr = out.featureValue(for: "end_logits")?.multiArrayValue,
               startArr.count >= seqLen,
@@ -1027,8 +1314,8 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         }
 
         let nullScore = startLogits[0] + endLogits[0]
-        let pStart = enc.passageTokenStart
-        let pEnd = min(enc.passageTokenEnd, seqLen)
+        let pStart = passageTokenStart
+        let pEnd = min(passageTokenEnd, seqLen)
         let maxSpanLen = 48
 
         // Pick top-20 start and top-20 end positions in the passage for O(1) span search.
@@ -1037,7 +1324,7 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         topStarts.reserveCapacity(pEnd - pStart)
         topEnds.reserveCapacity(pEnd - pStart)
         for i in pStart..<pEnd {
-            if enc.passageCharOffsets[i] != nil {
+            if passageCharOffsets[i] != nil {
                 topStarts.append((i, startLogits[i]))
                 topEnds.append((i, endLogits[i]))
             }
@@ -1049,17 +1336,14 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         let candEnds = topEnds.prefix(20)
 
         let windowChars = Array(windowText)
-        var bestScore = -Double.greatestFiniteMagnitude
-        var bestRange: (Int, Int)?
-        var bestText = ""
+        var candidates: [CandidateSpan] = []
+        candidates.reserveCapacity(32)
 
         for s in candStarts {
             for e in candEnds {
                 guard e.idx >= s.idx, (e.idx - s.idx) <= maxSpanLen else { continue }
-                let score = s.val + e.val
-                if score <= bestScore { continue }
-                guard let sOff = enc.passageCharOffsets[s.idx],
-                      let eOff = enc.passageCharOffsets[e.idx],
+                guard let sOff = passageCharOffsets[s.idx],
+                      let eOff = passageCharOffsets[e.idx],
                       sOff.start >= 0, eOff.end <= windowChars.count, sOff.start < eOff.end else {
                     continue
                 }
@@ -1069,13 +1353,38 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
                       rawSpan.rangeOfCharacter(from: .alphanumerics) != nil else {
                     continue
                 }
-                bestScore = score
-                bestRange = (sOff.start, eOff.end)
-                bestText = rawSpan
+                let score = s.val + e.val
+                let fromHeader = eOff.end <= prefixCharCount
+                let bodyRange: Range<Int>?
+                if !fromHeader {
+                    let relStart = max(0, sOff.start - prefixCharCount) + windowBaseCharOffset
+                    let relEnd = max(relStart, eOff.end - prefixCharCount + windowBaseCharOffset)
+                    bodyRange = relStart..<relEnd
+                } else {
+                    bodyRange = nil
+                }
+                candidates.append(CandidateSpan(
+                    answerText: rawSpan,
+                    spanScore: score,
+                    margin: score - nullScore,
+                    passageCharRange: bodyRange,
+                    fromHeader: fromHeader
+                ))
             }
         }
 
-        guard let range = bestRange else {
+        candidates.sort { $0.spanScore > $1.spanScore }
+        var distinctTop: [CandidateSpan] = []
+        distinctTop.reserveCapacity(6)
+        for c in candidates {
+            let key = c.answerText.lowercased()
+            if !distinctTop.contains(where: { $0.answerText.lowercased() == key }) {
+                distinctTop.append(c)
+                if distinctTop.count >= 6 { break }
+            }
+        }
+
+        guard let top = distinctTop.first else {
             return SpanResult(
                 answerText: "",
                 spanScore: -100.0,
@@ -1083,30 +1392,23 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
                 margin: -100.0 - nullScore,
                 confidence: 0.0,
                 passageCharRange: nil,
-                fromHeader: false
+                fromHeader: false,
+                topSpans: []
             )
         }
 
-        let margin = bestScore - nullScore
+        let margin = top.margin
         let confidence = 1.0 / (1.0 + exp(-margin))
-        let fromHeader = range.1 <= prefixCharCount
-        let bodyRange: Range<Int>?
-        if !fromHeader {
-            let relStart = max(0, range.0 - prefixCharCount) + windowBaseCharOffset
-            let relEnd = max(relStart, range.1 - prefixCharCount + windowBaseCharOffset)
-            bodyRange = relStart..<relEnd
-        } else {
-            bodyRange = nil
-        }
 
         return SpanResult(
-            answerText: bestText,
-            spanScore: bestScore,
+            answerText: top.answerText,
+            spanScore: top.spanScore,
             nullScore: nullScore,
             margin: margin,
             confidence: confidence,
-            passageCharRange: bodyRange,
-            fromHeader: fromHeader
+            passageCharRange: top.passageCharRange,
+            fromHeader: top.fromHeader,
+            topSpans: distinctTop
         )
     }
 
