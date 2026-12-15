@@ -2517,6 +2517,39 @@ final class OrmmaCoreTests: XCTestCase {
 
     /// Verifies multilingual XLM-R SQuAD2 QA, strict year/version near-miss rejection, partial multi-part reporting,
     /// bare numeric answers, and audio `not_searchable` coverage in MCP `list_sources` (1b, 1c, 1d, 1f, 1g).
+    func testIntegrityCheckRejectsChangedModelFile() throws {
+        guard let dir = CoreMLModelLocator.modelsDirectory() else {
+            throw XCTSkip("Bundled Models directory not present in test environment")
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-integrity-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let copy = tmp.appendingPathComponent("spm_vocab.bin")
+        try FileManager.default.copyItem(at: dir.appendingPathComponent("spm_vocab.bin"), to: copy)
+        XCTAssertTrue(CoreMLModelLocator.verifyIntegrity(prefixes: ["spm_vocab.bin"], in: tmp))
+        var data = try Data(contentsOf: copy)
+        data[data.count / 2] ^= 0xFF
+        try data.write(to: copy)
+        XCTAssertFalse(CoreMLModelLocator.verifyIntegrity(prefixes: ["spm_vocab.bin"], in: tmp))
+        try FileManager.default.removeItem(at: copy)
+        XCTAssertFalse(CoreMLModelLocator.verifyIntegrity(prefixes: ["spm_vocab.bin"], in: tmp))
+    }
+
+    func testPeriodAnchorsMatchWholeTokens() {
+        // Version
+        XCTAssertTrue(AnswerEngine.containsAsWholeToken("released in v2 last week", anchor: "v2"))
+        XCTAssertFalse(AnswerEngine.containsAsWholeToken("released in v20 last week", anchor: "v2"))
+        XCTAssertFalse(AnswerEngine.containsAsWholeToken("released in v2.1 last week", anchor: "v2"))
+        XCTAssertTrue(AnswerEngine.containsAsWholeToken("released in v2.1.", anchor: "v2.1"))
+        // Year
+        XCTAssertTrue(AnswerEngine.containsAsWholeToken("budget for 2024, approved", anchor: "2024"))
+        XCTAssertTrue(AnswerEngine.containsAsWholeToken("2024", anchor: "2024"))
+        // Year next to other digits
+        XCTAssertFalse(AnswerEngine.containsAsWholeToken("invoice 12024", anchor: "2024"))
+        XCTAssertFalse(AnswerEngine.containsAsWholeToken("invoice 20245", anchor: "2024"))
+        XCTAssertFalse(AnswerEngine.containsAsWholeToken("ref a2024b", anchor: "2024"))
+    }
+
     func testMultilingualQAPeriodStrictnessAndAudioCoverage() async throws {
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ormma-v2-multi-\(UUID().uuidString)", isDirectory: true)

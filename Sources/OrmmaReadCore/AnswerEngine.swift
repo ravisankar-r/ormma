@@ -1263,7 +1263,7 @@ public struct AnswerEngine: Sendable {
                 let dateLabel = Self.extractDocumentDate(for: chunk, explicitOnly: true)?.label.lowercased() ?? ""
                 let periodSearchable = dateLabel.isEmpty ? fullSearchable : "\(fullSearchable) \(dateLabel)"
                 let periodMatches = strictPeriodVersionAnchors.allSatisfy { anchor in
-                    periodSearchable.contains(anchor)
+                    Self.containsAsWholeToken(periodSearchable, anchor: anchor)
                 }
                 if !periodMatches {
                     continue
@@ -1778,6 +1778,32 @@ public struct AnswerEngine: Sendable {
         case .quantityOrAmount: return containsQuantityOrAmount(in: span)
         case .person, .reason, .general: return true
         }
+    }
+
+    /// True when `anchor` occurs in `text` as a whole token: not glued to a letter or digit on either side,
+    /// and not continued by a ".digit" (so "v2" does not match "v20" or "v2.1", and "2024" does not match "20245").
+    public static func containsAsWholeToken(_ text: String, anchor: String) -> Bool {
+        guard !anchor.isEmpty else { return false }
+        let chars = Array(text.unicodeScalars)
+        let a = Array(anchor.unicodeScalars)
+        guard chars.count >= a.count else { return false }
+        func isWord(_ u: Unicode.Scalar) -> Bool { CharacterSet.alphanumerics.contains(u) }
+        let anchorEndsWithDigit = CharacterSet.decimalDigits.contains(a[a.count - 1])
+        var i = 0
+        while i + a.count <= chars.count {
+            if Array(chars[i..<(i + a.count)]) == a {
+                let before = i == 0 ? false : isWord(chars[i - 1])
+                let end = i + a.count
+                var after = end < chars.count && isWord(chars[end])
+                if !after && anchorEndsWithDigit, end + 1 < chars.count,
+                   chars[end] == ".", CharacterSet.decimalDigits.contains(chars[end + 1]) {
+                    after = true
+                }
+                if !before && !after { return true }
+            }
+            i += 1
+        }
+        return false
     }
 
     /// Extracts explicit years, quarters, fiscal years, and version tags asked in the question (1f).

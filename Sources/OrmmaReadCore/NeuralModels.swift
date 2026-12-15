@@ -518,7 +518,6 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                let dir = CoreMLModelLocator.modelsDirectory(),
                let worker2 = try? MLModel(contentsOf: dir.appendingPathComponent(CoreMLModelLocator.biEncoderFilename), configuration: CoreMLModelLocator.defaultMLConfiguration()) {
                 let workers = [model, worker2]
-                let outLock = NSLock()
                 final class ResultBox: @unchecked Sendable {
                     var results: [[Float]?]
                     let lock = NSLock()
@@ -529,7 +528,6 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
                     let units: [WorkUnit]
                     init(_ w: [MLModel], _ u: [WorkUnit]) { self.workers = w; self.units = u }
                 }
-                _ = outLock
                 let rBox = ResultBox(results)
                 let mBox = ModelBox(workers, units)
                 DispatchQueue.concurrentPerform(iterations: 2) { wIdx in
