@@ -148,7 +148,8 @@ You do not need the app window for this. Build the tools, index a folder, share 
 **1. Build the command-line tools.**
 
 ```bash
-swift build -c release --product ormma --product ormma-mcp
+swift build -c release --product ormma
+swift build -c release --product ormma-mcp
 export PATH="$PWD/.build/release:$PATH"
 ```
 
