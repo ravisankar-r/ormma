@@ -4,6 +4,13 @@ All notable changes to Ormma are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Connect any local model server: Ollama or any OpenAI-compatible server (LM Studio, llama.cpp `llama-server`, Jan, MLX-LM, vLLM). The OpenAI-compatible client asks for `json_schema` output, retries once with `json_object`, then with none, and remembers which worked. A base URL may end in `/v1`.
+- Optional API key for the model server, stored in the Keychain.
+- Settings, "Local model (optional)": Off/On switch, a Detect button (loopback ports 11434, 1234, 8080, 1337, 8000, 300 ms each), manual entry, a Test button (time to first token, total time, structured JSON), and model suggestions. `docs/local-models.md` has the same guidance.
+- "Allow a model server on my local network" (off by default): permits private addresses only. Public addresses and host names that resolve to public addresses are always refused.
+- `ormma-eval ask` and `ormma-eval devset` accept `--generator openai --endpoint <url> --model <name>`.
+
 ### Changed
 - Ormma is now open source under the MIT licence. There is no paid tier, licence key, trial limit or update service.
 - The only network traffic the app can produce is to a local model server on loopback, if you enable one.

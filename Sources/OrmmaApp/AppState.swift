@@ -126,6 +126,12 @@ final class OrmmaAppState {
     var detectedModels: [LocalModelInfo] = []
     var ollamaStatusMessage: String = "Not checked yet"
     var isCheckingOllama: Bool = false
+    var detectedServers: [DetectedServer] = []
+    var isDetectingServers: Bool = false
+    var hasDetectedOnce: Bool = false
+    var modelTestResult: LocalModelTestResult?
+    var modelTestMessage: String?
+    var isTestingModel: Bool = false
     var settingsTab: SettingsTab = .privacy
 
     // MCP Diagnostics, One-Click Install & Audit Log
@@ -152,13 +158,15 @@ final class OrmmaAppState {
         static let llmEndpoint = "ormma.llm.endpoint"
         static let llmModel = "ormma.llm.model"
         static let preferAppleFM = "ormma.llm.preferAppleFM"
+        static let llmKind = "ormma.llm.kind"
+        static let llmAllowLocalNetwork = "ormma.llm.allowLocalNetwork"
         static let historyRetention = "ormma.history.retention"
     }
 
     init() {
         let defaultPath = OrmmaDatabase.defaultDatabaseURL().path
         self.databasePathDisplay = defaultPath
-        let client = LocalLLMClient()
+        let client = LocalLLMClient(apiKey: { LocalModelKeychain.load() })
         self.llmClient = client
 
         do {
@@ -183,7 +191,9 @@ final class OrmmaAppState {
             enabled: savedEnabled,
             endpointURL: savedEndpoint,
             modelName: savedModel,
-            preferAppleFoundationModels: savedPreferFM
+            preferAppleFoundationModels: savedPreferFM,
+            serverKind: defaults.string(forKey: DefaultsKey.llmKind).flatMap(LocalModelServerKind.init(rawValue:)) ?? .ollama,
+            allowLocalNetwork: defaults.bool(forKey: DefaultsKey.llmAllowLocalNetwork)
         )
         if let rawRetention = defaults.string(forKey: DefaultsKey.historyRetention),
            let parsedRetention = HistoryRetention(rawValue: rawRetention) {
@@ -1304,6 +1314,8 @@ final class OrmmaAppState {
         defaults.set(llmConfig.endpointURL, forKey: DefaultsKey.llmEndpoint)
         defaults.set(llmConfig.modelName, forKey: DefaultsKey.llmModel)
         defaults.set(llmConfig.preferAppleFoundationModels, forKey: DefaultsKey.preferAppleFM)
+        defaults.set(llmConfig.serverKind.rawValue, forKey: DefaultsKey.llmKind)
+        defaults.set(llmConfig.allowLocalNetwork, forKey: DefaultsKey.llmAllowLocalNetwork)
     }
 
     var selectedModelInfo: LocalModelInfo? {
@@ -1331,35 +1343,71 @@ final class OrmmaAppState {
             return "Small models (under 2 GB / 3B parameters) frequently misstate facts. A 3B–8B local model is recommended."
         }
         if !detectedModels.isEmpty && selectedModelInfo == nil {
-            return "'\(llmConfig.modelName)' is not currently installed in local Ollama. Select an installed model or run `ollama pull \(llmConfig.modelName)`."
+            return "'\(llmConfig.modelName)' is not in the server's model list. Select a listed model, or load it in your model server first."
         }
         return nil
     }
 
+    /// Lists the models of the configured server (Ollama or OpenAI-compatible).
     func detectLocalModels(silent: Bool = false) async {
-        guard llmConfig.validatedLoopbackURL != nil else {
-            ollamaStatusMessage = "Blocked: endpoint must be 127.0.0.1, localhost, or ::1."
+        guard llmConfig.validatedEndpointURL != nil else {
+            ollamaStatusMessage = llmConfig.allowLocalNetwork
+                ? "Blocked: this address is not a loopback or private network address."
+                : "Blocked: the address must be 127.0.0.1, localhost, or ::1."
             return
         }
         isCheckingOllama = true
         defer { isCheckingOllama = false }
+        let kindName = llmConfig.serverKind == .ollama ? "Ollama" : "the model server"
 
         do {
-            let models = try await llmClient.listOllamaModels(config: llmConfig)
+            let models = try await llmClient.listModels(config: llmConfig)
             detectedModels = models
             let localOnly = models.filter { !$0.isRemoteCloud }
             if localOnly.isEmpty {
-                ollamaStatusMessage = "Ollama is running locally, but no on-device models are pulled yet (e.g. `ollama pull qwen2.5:3b`)."
+                ollamaStatusMessage = "Connected to \(kindName), but it lists no on-device models."
             } else {
-                ollamaStatusMessage = "Connected to local Ollama (\(localOnly.count) on-device \(localOnly.count == 1 ? "model" : "models") available)"
+                ollamaStatusMessage = "Connected to \(kindName) (\(localOnly.count) on-device \(localOnly.count == 1 ? "model" : "models") available)"
                 // Never auto-select a warned small model or silently overwrite user's chosen model.
             }
         } catch {
             detectedModels = []
-            ollamaStatusMessage = "Local Ollama not detected — using Ormma's built-in on-device engine."
+            ollamaStatusMessage = "Could not reach \(kindName) at \(llmConfig.normalizedEndpoint). Using Ormma's built-in on-device engine."
             if !silent {
-                showBanner(.info, "Ollama is not running on localhost")
+                showBanner(.info, "No local model server answered at that address")
             }
+        }
+    }
+
+    /// Probes the usual ports on 127.0.0.1 only.
+    func detectServers() async {
+        isDetectingServers = true
+        defer { isDetectingServers = false }
+        detectedServers = await LocalModelDetector().detect()
+        hasDetectedOnce = true
+    }
+
+    /// Fills in the manual fields from a detected server.
+    func useDetectedServer(_ server: DetectedServer, model: String? = nil) {
+        llmConfig.serverKind = server.kind
+        llmConfig.endpointURL = server.baseURL
+        if let model = model ?? server.models.first(where: { !$0.isRemoteCloud })?.name {
+            llmConfig.modelName = model
+        }
+        detectedModels = server.models
+        saveLLMConfig()
+    }
+
+    /// One short request: time to first token, total time, and whether structured JSON worked.
+    func testLocalModel() async {
+        isTestingModel = true
+        modelTestResult = nil
+        modelTestMessage = nil
+        defer { isTestingModel = false }
+        do {
+            modelTestResult = try await llmClient.testConnection(config: llmConfig)
+        } catch {
+            modelTestMessage = error.localizedDescription
         }
     }
 
@@ -1625,6 +1673,9 @@ final class OrmmaAppState {
         defaults.removeObject(forKey: DefaultsKey.llmEndpoint)
         defaults.removeObject(forKey: DefaultsKey.llmModel)
         defaults.removeObject(forKey: DefaultsKey.preferAppleFM)
+        defaults.removeObject(forKey: DefaultsKey.llmKind)
+        defaults.removeObject(forKey: DefaultsKey.llmAllowLocalNetwork)
+        LocalModelKeychain.save(nil)
         defaults.removeObject(forKey: DefaultsKey.historyRetention)
 
         // Reset in-memory state and re-initialize a clean encrypted index

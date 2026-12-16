@@ -715,7 +715,7 @@ public struct AnswerEngine: Sendable {
         let canUseOllama: Bool = {
             guard generator != nil,
                   llmConfig.enabled,
-                  llmConfig.validatedLoopbackURL != nil,
+                  llmConfig.validatedEndpointURL != nil,
                   !LocalModelInfo.looksLikeRemoteCloudModel(name: llmConfig.modelName, remoteHost: nil, remoteModel: nil) else {
                 return false
             }

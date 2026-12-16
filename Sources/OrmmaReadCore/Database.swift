@@ -16,7 +16,7 @@ public enum OrmmaError: Error, LocalizedError, Sendable {
         case .schemaVersionTooNew(let found, let supported):
             return "This Ormma index uses schema v\(found), which is newer than this app supports (v\(supported)). Update Ormma to open it."
         case .invalidPath(let path): return "Invalid path: \(path)"
-        case .nonLoopbackEndpointRejected(let url): return "Blocked non-local endpoint '\(url)'. Ormma only connects to localhost."
+        case .nonLoopbackEndpointRejected(let url): return "Blocked non-local endpoint '\(url)'. Ormma only connects to this Mac, or to your local network if you allow it."
         case .localLLMUnavailable(let msg): return "Local model unavailable: \(msg)"
         }
     }

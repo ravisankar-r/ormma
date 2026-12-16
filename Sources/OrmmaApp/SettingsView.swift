@@ -6,6 +6,8 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var state: OrmmaAppState
     @State private var selectedMCPClient = "Claude Desktop"
+    @State private var apiKeyDraft = ""
+    @State private var apiKeyStored = false
 
     var body: some View {
         TabView(selection: $state.settingsTab) {
@@ -63,7 +65,7 @@ struct SettingsView: View {
             Section("Local Storage & Privacy") {
                 LabeledContent("Network access") {
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(state.llmConfig.enabled ? "Loopback only (127.0.0.1)" : "Offline (no background requests)")
+                        Text(state.llmConfig.enabled ? (state.llmConfig.allowLocalNetwork ? "Your local network (model server you chose)" : "Loopback only (127.0.0.1)") : "Offline (no background requests)")
                             .foregroundStyle(OrmmaTheme.inkSecondary)
                     }
                 }
@@ -214,8 +216,8 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Optional Local Ollama (3B+ Recommended)") {
-                Toggle("Use local Ollama for plain-language answers", isOn: Binding(
+            Section("Local model (optional)") {
+                Toggle("Use a local model for plain-language answers", isOn: Binding(
                     get: { state.llmConfig.enabled },
                     set: { newVal in
                         state.llmConfig.enabled = newVal
@@ -225,14 +227,73 @@ struct SettingsView: View {
                         }
                     }
                 ))
+                Text(state.llmConfig.enabled ? "On: answers are written by the model you choose below." : "Off: Ormma answers with its built-in on-device engine and contacts no model server.")
+                    .font(.caption)
+                    .foregroundStyle(OrmmaTheme.inkSecondary)
 
-                Text("Each generated claim must quote a verbatim span from its cited passage and pass localized fact & item-scope checking before being shown. Unverified claims are dropped.")
+                Text("Ormma sends the model your question and the passages it found, nothing else. Ormma does not download models: run one yourself in Ollama, LM Studio, llama.cpp, Jan, MLX-LM or vLLM.")
+                    .font(.caption)
+                    .foregroundStyle(OrmmaTheme.inkSecondary)
+
+                Text("Each generated claim must quote a verbatim span from its cited passage and pass fact and item-scope checks before it is shown. Unverified claims are dropped.")
                     .font(.caption)
                     .foregroundStyle(OrmmaTheme.inkSecondary)
             }
 
-            Section("Connection (Loopback Only)") {
-                LabeledContent("Localhost URL") {
+            Section("Servers on this Mac") {
+                HStack {
+                    Button {
+                        Task { await state.detectServers() }
+                    } label: {
+                        if state.isDetectingServers {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Detect")
+                        }
+                    }
+                    .controlSize(.small)
+                    Text("Checks 127.0.0.1 on ports 11434, 1234, 8080, 1337 and 8000.")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkSecondary)
+                }
+                if state.hasDetectedOnce && state.detectedServers.isEmpty {
+                    Text("No local model server answered. Start one, or enter its address below.")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkTertiary)
+                }
+                ForEach(state.detectedServers) { server in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("\(server.label) · port \(server.port)")
+                            Text(server.kind == .ollama ? "Ollama API" : "OpenAI-compatible API")
+                                .font(.caption)
+                                .foregroundStyle(OrmmaTheme.inkTertiary)
+                            Spacer()
+                            Button("Use") { state.useDetectedServer(server) }
+                                .controlSize(.small)
+                        }
+                        let names = server.models.filter { !$0.isRemoteCloud }.map(\.name)
+                        Text(names.isEmpty ? "No models listed" : names.joined(separator: ", "))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(OrmmaTheme.inkSecondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+
+            Section("Server") {
+                Picker("Kind", selection: Binding(
+                    get: { state.llmConfig.serverKind },
+                    set: { newVal in
+                        state.llmConfig.serverKind = newVal
+                        state.saveLLMConfig()
+                    }
+                )) {
+                    Text("Ollama").tag(LocalModelServerKind.ollama)
+                    Text("OpenAI-compatible").tag(LocalModelServerKind.openaiCompatible)
+                }
+
+                LabeledContent("URL") {
                     HStack(spacing: 8) {
                         TextField("", text: Binding(
                             get: { state.llmConfig.endpointURL },
@@ -240,7 +301,7 @@ struct SettingsView: View {
                                 state.llmConfig.endpointURL = newVal
                                 state.saveLLMConfig()
                             }
-                        ), prompt: Text("http://127.0.0.1:11434"))
+                        ), prompt: Text(state.llmConfig.serverKind == .ollama ? "http://127.0.0.1:11434" : "http://127.0.0.1:1234/v1"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.callout, design: .monospaced))
@@ -251,15 +312,17 @@ struct SettingsView: View {
                             if state.isCheckingOllama {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("Detect")
+                                Text("List models")
                             }
                         }
                         .controlSize(.small)
                     }
                 }
 
-                if state.llmConfig.validatedLoopbackURL == nil {
-                    Label("Non-local hosts are blocked. Only 127.0.0.1, localhost, or ::1 are allowed.", systemImage: "exclamationmark.triangle.fill")
+                if state.llmConfig.validatedEndpointURL == nil {
+                    Label(state.llmConfig.allowLocalNetwork
+                          ? "Blocked. Only this Mac and private local-network addresses are allowed."
+                          : "Blocked. Only 127.0.0.1, localhost, or ::1 are allowed.", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(OrmmaTheme.errorInk)
                 } else {
@@ -278,7 +341,7 @@ struct SettingsView: View {
                         }
                     )) {
                         if !localModels.contains(where: { $0.name == state.llmConfig.modelName }) {
-                            Text("\(state.llmConfig.modelName) (not installed)")
+                            Text("\(state.llmConfig.modelName) (not listed)")
                                 .tag(state.llmConfig.modelName)
                         }
                         ForEach(localModels) { model in
@@ -303,16 +366,97 @@ struct SettingsView: View {
                     }
                 }
 
+                LabeledContent("API key (optional)") {
+                    HStack(spacing: 8) {
+                        SecureField("", text: $apiKeyDraft, prompt: Text(apiKeyStored ? "Saved in Keychain" : "None"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                if !apiKeyDraft.isEmpty {
+                                    apiKeyStored = LocalModelKeychain.save(apiKeyDraft)
+                                    apiKeyDraft = ""
+                                }
+                            }
+                        if apiKeyStored {
+                            Button("Remove") {
+                                LocalModelKeychain.save(nil)
+                                apiKeyStored = false
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                Text("Most local servers need no key. If you enter one, press Return to store it in your Keychain. It is sent only to this server.")
+                    .font(.caption)
+                    .foregroundStyle(OrmmaTheme.inkSecondary)
+
                 if let warning = state.selectedModelWarning {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(OrmmaTheme.errorInk)
                 }
+
+                Toggle("Allow a model server on my local network", isOn: Binding(
+                    get: { state.llmConfig.allowLocalNetwork },
+                    set: { newVal in
+                        state.llmConfig.allowLocalNetwork = newVal
+                        state.saveLLMConfig()
+                    }
+                ))
+                if state.llmConfig.allowLocalNetwork {
+                    Label("Your question and the passages from your files are sent to that machine, over your network. Only private addresses are allowed (10.x, 172.16-31.x, 192.168.x, 100.64-127.x, fe80::, fc00::, .local names). Public addresses are always refused.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.errorInk)
+                }
+            }
+
+            Section("Test") {
+                HStack {
+                    Button {
+                        Task { await state.testLocalModel() }
+                    } label: {
+                        if state.isTestingModel {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Test")
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(state.llmConfig.validatedEndpointURL == nil || state.isTestingModel)
+                    Text("Sends one short request. No passages from your files.")
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.inkSecondary)
+                }
+                if let r = state.modelTestResult {
+                    let ttft = r.timeToFirstTokenSeconds.map { String(format: "%.2f s", $0) } ?? "n/a"
+                    Text("First token \(ttft) · total \(String(format: "%.2f s", r.totalSeconds)) · structured JSON \(r.structuredJSONWorked ? "worked" : "did not work")\(r.structuredMode.map { " (\($0.rawValue))" } ?? "")")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(r.structuredJSONWorked ? OrmmaTheme.trustGreen : OrmmaTheme.errorInk)
+                }
+                if let m = state.modelTestMessage {
+                    Text(m)
+                        .font(.caption)
+                        .foregroundStyle(OrmmaTheme.errorInk)
+                }
+            }
+
+            Section("Model suggestions") {
+                Text("Guidance, not a promise. Ormma has no accuracy numbers for any model yet.")
+                    .font(.caption)
+                    .foregroundStyle(OrmmaTheme.inkSecondary)
+                Text("Qwen3-4B-Instruct-2507, Q4_K_M: about 3 GB of RAM. The model Ormma is tested with.")
+                    .font(.caption)
+                Text("Larger models such as 8B: for Macs with 16 GB or more. Untested.")
+                    .font(.caption)
+                Text("See docs/local-models.md in the Ormma repository.")
+                    .font(.caption)
+                    .foregroundStyle(OrmmaTheme.inkTertiary)
             }
         }
         .formStyle(.grouped)
         .onAppear {
-            if state.detectedModels.isEmpty && state.llmConfig.validatedLoopbackURL != nil {
+            apiKeyStored = LocalModelKeychain.load() != nil
+            if state.llmConfig.enabled && state.detectedModels.isEmpty && state.llmConfig.validatedEndpointURL != nil {
                 Task { await state.detectLocalModels(silent: true) }
             }
         }

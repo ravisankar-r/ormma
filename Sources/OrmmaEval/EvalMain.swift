@@ -1091,3 +1091,24 @@ struct OrmmaEvalMain {
             .joined(separator: " ")
     }
 }
+
+/// Turns `--generator ollama|openai [--endpoint URL] [--model NAME]` into a `LocalLLMConfig`.
+/// `openai` means any OpenAI-compatible local server and needs both `--endpoint` and `--model`.
+/// `ollama` keeps its defaults (127.0.0.1:11434) unless overridden. Loopback only; the engine refuses anything else.
+func configureLocalModel(_ config: inout LocalLLMConfig, generator: String, endpoint: String?, model: String?, tool: String) -> Bool {
+    config.enabled = true
+    if generator == "openai" {
+        guard let endpoint, !endpoint.isEmpty, let model, !model.isEmpty else {
+            fputs("ormma-eval \(tool): --generator openai needs --endpoint <url> and --model <name>\n", stderr)
+            return false
+        }
+        config.serverKind = .openaiCompatible
+    }
+    if let endpoint, !endpoint.isEmpty { config.endpointURL = endpoint }
+    if let model, !model.isEmpty { config.modelName = model }
+    if config.validatedEndpointURL == nil {
+        fputs("ormma-eval \(tool): endpoint must be 127.0.0.1, localhost or ::1\n", stderr)
+        return false
+    }
+    return true
+}

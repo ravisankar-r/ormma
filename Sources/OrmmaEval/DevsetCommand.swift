@@ -14,12 +14,15 @@ enum DevsetCommand {
         var cache = ""
         var mode = "app"
         var generator = "none"
+        var endpoint: String?
+        var model: String?
         var compare: String?
     }
 
     static func usage() -> String {
         """
-        Usage: ormma-eval devset --devset <dir> --out <dir> [--mode app|mcp] [--generator none|ollama|apple]
+        Usage: ormma-eval devset --devset <dir> --out <dir> [--mode app|mcp] [--generator none|ollama|openai|apple]
+                              [--endpoint <url> --model <name>]
                                  [--compare <earlier out dir>] [--cache <dir>]
         <dir> holds corpus/, questions.jsonl and MANIFEST.sha256 (read-only). --cache defaults to $TMPDIR/ormma-devset-cache.
         Writes results.jsonl, summary.json, summary.md and traces.jsonl into --out.
@@ -39,6 +42,8 @@ enum DevsetCommand {
             case "--cache": o.cache = value() ?? ""
             case "--mode": o.mode = value() ?? ""
             case "--generator": o.generator = value() ?? ""
+            case "--endpoint": o.endpoint = value()
+            case "--model": o.model = value()
             case "--compare": o.compare = value()
             case "-h", "--help": print(usage()); return 0
             default: fputs("ormma-eval devset: unknown argument \(args[i])\n\(usage())\n", stderr); return 2
@@ -46,7 +51,7 @@ enum DevsetCommand {
             i += 1
         }
         guard !o.devset.isEmpty, !o.out.isEmpty, ["app", "mcp"].contains(o.mode),
-              ["none", "ollama", "apple"].contains(o.generator) else { fputs(usage() + "\n", stderr); return 2 }
+              ["none", "ollama", "openai", "apple"].contains(o.generator) else { fputs(usage() + "\n", stderr); return 2 }
         if o.mode == "mcp" && o.generator != "none" {
             fputs("ormma-eval devset: --mode mcp never uses a generator\n", stderr); return 2
         }
@@ -112,7 +117,9 @@ enum DevsetCommand {
             engine = AnswerEngine(database: database, embedder: .lowMemoryShared)
         } else {
             switch o.generator {
-            case "ollama": llmConfig.enabled = true; engine = AnswerEngine(database: database, generator: LocalLLMClient())
+            case "ollama", "openai":
+                guard configureLocalModel(&llmConfig, generator: o.generator, endpoint: o.endpoint, model: o.model, tool: "devset") else { return 2 }
+                engine = AnswerEngine(database: database, generator: LocalLLMClient())
             case "apple": llmConfig.preferAppleFoundationModels = true; engine = AnswerEngine(database: database, generator: LocalLLMClient())
             default: engine = AnswerEngine(database: database)
             }

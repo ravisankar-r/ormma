@@ -680,26 +680,47 @@ public struct PassageContext: Sendable, Hashable {
     }
 }
 
+public enum LocalModelServerKind: String, Codable, Hashable, Sendable, CaseIterable {
+    case ollama
+    case openaiCompatible
+
+    public var displayName: String {
+        switch self {
+        case .ollama: return "Ollama"
+        case .openaiCompatible: return "OpenAI-compatible (LM Studio, llama.cpp, Jan, vLLM, MLX-LM)"
+        }
+    }
+}
+
+/// Configuration of the optional local model server: kind, base URL, model name and the local-network switch.
+/// The API key is never stored here: it lives in the Keychain and is handed to the client separately.
 public struct LocalLLMConfig: Codable, Hashable, Sendable {
     public var enabled: Bool
     public var endpointURL: String
     public var modelName: String
     public var preferAppleFoundationModels: Bool
+    public var serverKind: LocalModelServerKind
+    /// Opt-in: also allow a server on a private address (10/8, 172.16/12, 192.168/16, 100.64/10, fe80::/10, fc00::/7, .local).
+    public var allowLocalNetwork: Bool
 
     public init(
         enabled: Bool = false,
         endpointURL: String = "http://127.0.0.1:11434",
         modelName: String = "qwen2.5:3b",
-        preferAppleFoundationModels: Bool = false
+        preferAppleFoundationModels: Bool = false,
+        serverKind: LocalModelServerKind = .ollama,
+        allowLocalNetwork: Bool = false
     ) {
         self.enabled = enabled
         self.endpointURL = endpointURL
         self.modelName = modelName
         self.preferAppleFoundationModels = preferAppleFoundationModels
+        self.serverKind = serverKind
+        self.allowLocalNetwork = allowLocalNetwork
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, endpointURL, modelName, preferAppleFoundationModels
+        case enabled, endpointURL, modelName, preferAppleFoundationModels, serverKind, allowLocalNetwork
     }
 
     public init(from decoder: Decoder) throws {
@@ -708,20 +729,25 @@ public struct LocalLLMConfig: Codable, Hashable, Sendable {
         self.endpointURL = try c.decodeIfPresent(String.self, forKey: .endpointURL) ?? "http://127.0.0.1:11434"
         self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "qwen2.5:3b"
         self.preferAppleFoundationModels = try c.decodeIfPresent(Bool.self, forKey: .preferAppleFoundationModels) ?? false
+        self.serverKind = try c.decodeIfPresent(LocalModelServerKind.self, forKey: .serverKind) ?? .ollama
+        self.allowLocalNetwork = try c.decodeIfPresent(Bool.self, forKey: .allowLocalNetwork) ?? false
     }
 
-    /// Privacy invariant: local LLM requests may ONLY target loopback addresses.
+    /// Base URL with a trailing slash (and, for OpenAI-compatible servers, a trailing `/v1`) removed.
+    public var normalizedEndpoint: String {
+        LocalEndpointPolicy.normalizedBase(endpointURL, stripV1: serverKind == .openaiCompatible)
+    }
+
+    /// Privacy invariant: requests may ONLY target loopback addresses (strict, ignores the local-network switch).
     public var validatedLoopbackURL: URL? {
-        guard let url = URL(string: endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased() else {
-            return nil
-        }
-        let allowedHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
-        guard allowedHosts.contains(host) else {
-            return nil
-        }
-        return url
+        LocalEndpointPolicy.syntacticallyAllowed(normalizedEndpoint, allowLocalNetwork: false)
+    }
+
+    /// Syntactic check honouring the local-network switch. DNS is checked per request by `LocalEndpointPolicy.authorize`.
+    public var validatedEndpointURL: URL? {
+        LocalEndpointPolicy.syntacticallyAllowed(normalizedEndpoint, allowLocalNetwork: allowLocalNetwork)
     }
 }
+
+/// The configured local model server.
+public typealias LocalModelServer = LocalLLMConfig

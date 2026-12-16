@@ -11,7 +11,7 @@ Ormma treats local files, emails, and saved web pages as untrusted input and mak
 | **Sandboxed parsing** | Untrusted files (PDF, HTML, WebArchive, DOCX, RTF, RTFD, EML, EMLX) are parsed inside `OrmmaParser.xpc`, signed with `com.apple.security.app-sandbox = true` and **no** network or filesystem entitlements. It receives only a read-only `FileHandle`. If XPC crashes or times out (30s cap), Ormma fails closed and never falls back to unsandboxed parsing. |
 | **Hidden-text & injection defense** | HTML/CSS hidden-text stripping removes `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, white/transparent text, `clip`/`clip-path`, off-screen elements, `height:0; overflow:hidden`, and HTML `hidden` attributes (including CSS comment & HTML entity obfuscations). PDF extraction filters invisible render mode `3`, white-on-white, and micro-font text. `PromptInjectionGuard` strips adversarial directives (including zero-width Unicode obfuscations) before grounding or MCP output. |
 | **ZIP-bomb & symlink containment** | `.docx` archives are inspected via their ZIP central directory before opening (rejecting missing EOCD, spoofed sizes, ZIP64, >25 MB expansion, >2,000 entries, or >80× ratio). Symlinks escaping the chosen root folder are skipped and logged. |
-| **Loopback-only local LLM** | Local Ollama requests strictly allow `127.0.0.1`, `localhost`, or `::1`, disable proxies and HTTP redirects, and fail closed if `/api/show` cannot verify the model is local. |
+| **Local-only model server** | Requests to a local model server (Ollama or OpenAI-compatible) allow only `127.0.0.1`, `localhost`, or `::1` by default, plus private addresses if you opt in. Public addresses, and host names resolving to them, are always refused (resolved once per request). Proxies, cookies, caching and HTTP redirects are disabled. For Ollama it fails closed if `/api/show` cannot verify the model is local. |
 | **Governed MCP (`ormma-mcp`)** | Opens `index.sqlite` strictly read-only (`SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON`), enforces per-folder opt-in (default OFF), exposes relative paths only, restricts `read_passage` to chunk IDs returned in the same session, and appends every call atomically to `mcp-audit.jsonl`. |
 
 ### Threat Model Note: Local Key File
@@ -26,7 +26,7 @@ Launch Ormma, index a folder, ask questions, and run:
 ```bash
 lsof -i -a -p "$(pgrep -x Ormma)"
 ```
-Expected output: **empty** (no sockets unless you enabled local Ollama, in which case only `127.0.0.1` appears). You can also verify with Little Snitch or Lulu.
+Expected output: **empty** (no sockets unless you enabled a local model server, in which case only that server's address appears (`127.0.0.1` by default)). You can also verify with Little Snitch or Lulu.
 
 ### Verify No Plaintext in the Index Database
 Index a folder containing a unique marker string like `ORMMA_CANARY_948271`, then check:

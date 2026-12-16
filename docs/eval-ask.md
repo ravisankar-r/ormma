@@ -6,7 +6,8 @@ The index is opened read-only and is never written.
 ```
 swift build -c release --product ormma-eval
 ormma-eval ask --db <index.sqlite> --questions <in.jsonl> --out <out.jsonl> \
-               [--trace <trace.jsonl>] [--mode app|mcp] [--generator none|ollama|apple]
+               [--trace <trace.jsonl>] [--mode app|mcp] [--generator none|ollama|openai|apple]
+               [--endpoint <url> --model <name>]
 ```
 
 - Models are found as usual (`ORMMA_MODELS_DIR`).
@@ -18,8 +19,10 @@ ormma-eval ask --db <index.sqlite> --questions <in.jsonl> --out <out.jsonl> \
   embedder, no generator, no MaxSim re-rank) and only searches folders marked shared, like `ormma-mcp`.
   If no folder is shared it returns the `no_shared_folders` payload.
 - `--mode app` (default) builds it as `AppState` does (full mode, shared embedder, MaxSim re-rank on)
-  and searches every folder. `--generator none` (default) passes no generator. `ollama` and `apple`
-  pass a `LocalLLMClient` with the matching `LocalLLMConfig`.
+  and searches every folder. `--generator none` (default) passes no generator. `ollama`, `openai` and `apple`
+  pass a `LocalLLMClient` with the matching `LocalLLMConfig`. `openai` means any OpenAI-compatible local server
+  and needs `--endpoint <url>` (loopback only) and `--model <name>`; `ollama` takes the same two flags as optional
+  overrides of `http://127.0.0.1:11434` and `qwen2.5:3b`.
 - Apple Foundation Models are off by default (`LocalLLMConfig.preferAppleFoundationModels == false`).
   `--generator apple` turns them on for the run.
 
@@ -71,7 +74,8 @@ Deciding rules: `extractive_answered`, `no_grounded_candidates_relevant_passages
 # `ormma-eval devset`: score the answer path on an external dev set
 
 ```
-ormma-eval devset --devset <dir> --out <dir> [--mode app|mcp] [--generator none|ollama|apple]
+ormma-eval devset --devset <dir> --out <dir> [--mode app|mcp] [--generator none|ollama|openai|apple]
+                  [--endpoint <url> --model <name>]
                   [--compare <earlier out dir>] [--cache <dir>]
 ```
 

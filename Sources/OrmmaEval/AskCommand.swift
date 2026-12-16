@@ -13,12 +13,15 @@ enum AskCommand {
         var tracePath: String?
         var mode = "app"
         var generator = "none"
+        var endpoint: String?
+        var model: String?
     }
 
     static func usage() -> String {
         """
         Usage: ormma-eval ask --db <index.sqlite> --questions <in.jsonl> --out <out.jsonl>
-                              [--trace <trace.jsonl>] [--mode app|mcp] [--generator none|ollama|apple]
+                              [--trace <trace.jsonl>] [--mode app|mcp] [--generator none|ollama|openai|apple]
+                              [--endpoint <url> --model <name>]
         Questions: one JSON object per line: {"id": "...", "question": "..."}
         Output:    one line per question: {"id", "elapsed_s", "payload"} or {"id", "error"}
         """
@@ -36,6 +39,8 @@ enum AskCommand {
             case "--trace": o.tracePath = value()
             case "--mode": o.mode = value() ?? ""
             case "--generator": o.generator = value() ?? ""
+            case "--endpoint": o.endpoint = value()
+            case "--model": o.model = value()
             case "-h", "--help":
                 print(usage()); return 0
             default:
@@ -44,7 +49,7 @@ enum AskCommand {
             i += 1
         }
         guard !o.dbPath.isEmpty, !o.questionsPath.isEmpty, !o.outPath.isEmpty,
-              ["app", "mcp"].contains(o.mode), ["none", "ollama", "apple"].contains(o.generator) else {
+              ["app", "mcp"].contains(o.mode), ["none", "ollama", "openai", "apple"].contains(o.generator) else {
             fputs(usage() + "\n", stderr); return 2
         }
         if o.mode == "mcp" && o.generator != "none" {
@@ -86,8 +91,8 @@ enum AskCommand {
             engine = AnswerEngine(database: database, embedder: .lowMemoryShared)
         } else {
             switch o.generator {
-            case "ollama":
-                llmConfig.enabled = true
+            case "ollama", "openai":
+                guard configureLocalModel(&llmConfig, generator: o.generator, endpoint: o.endpoint, model: o.model, tool: "ask") else { return 2 }
                 engine = AnswerEngine(database: database, generator: LocalLLMClient())
             case "apple":
                 llmConfig.preferAppleFoundationModels = true
