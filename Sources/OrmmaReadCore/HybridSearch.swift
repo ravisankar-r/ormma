@@ -447,6 +447,13 @@ public struct HybridSearchEngine: Sendable {
 
         hits.sort { $0.combinedScore > $1.combinedScore }
 
+        // Trace only: first-pass fused order (before MaxSim re-rank).
+        var traceAlign: [Int64: [String: Any]] = [:]
+        let tracePreRank: [Int64: Int] = AnswerTrace.isActive
+            ? Dictionary(uniqueKeysWithValues: hits.prefix(40).enumerated().map { ($1.chunk.id, $0 + 1) })
+            : [:]
+        let traceRerankStart = AnswerTrace.start()
+
         // Rerank top 12 candidates using ColBERT-style token-level MaxSim weighted heavily on body text
         // so reworded questions and exact pages/cues surface at the top (skip in lowMemoryMode for <= 30 MB MCP RSS).
         let rerankCount = min(12, hits.count)
@@ -470,6 +477,13 @@ public struct HybridSearchEngine: Sendable {
                 let meanBlend = (0.70 * bodyAlign.meanSim) + (0.30 * fullAlign.meanSim)
                 let minBlend = (0.65 * bodyAlign.minSim) + (0.35 * fullAlign.minSim)
                 let blended = (0.56 * h.combinedScore) + (0.30 * meanBlend) + (0.14 * minBlend)
+                if AnswerTrace.isActive {
+                    traceAlign[h.chunk.id] = [
+                        "body_mean_sim": bodyAlign.meanSim, "body_min_sim": bodyAlign.minSim,
+                        "full_mean_sim": fullAlign.meanSim, "full_min_sim": fullAlign.minSim,
+                        "pre_rerank_fused": h.combinedScore, "blended": blended
+                    ]
+                }
                 reranked.append((
                     SearchHit(
                         chunk: h.chunk,
@@ -488,6 +502,33 @@ public struct HybridSearchEngine: Sendable {
             }
         }
 
-        return Array(hits.prefix(limit))
+        AnswerTrace.stop("rerank", since: traceRerankStart)
+        let finalHits = Array(hits.prefix(limit))
+        AnswerTrace.recordRetrieval {
+            [
+                "query": trimmed,
+                "limit": limit,
+                "low_memory_mode": database.lowMemoryMode,
+                "maxsim_rerank_ran": !database.lowMemoryMode && rerankCount > 1 && !contentTerms.isEmpty,
+                "hits": finalHits.enumerated().map { idx, h -> [String: Any] in
+                    var e: [String: Any] = [
+                        "rank": idx + 1,
+                        "chunk_id": h.chunk.id,
+                        "document": h.chunk.documentTitle,
+                        "locator": h.chunk.locator,
+                        "keyword_bm25": h.bm25Score,
+                        "keyword_rank": ftsRank[h.chunk.id].map { $0 as Any } ?? NSNull(),
+                        "dense_cosine": semanticMap[h.chunk.id] ?? 0.0,
+                        "dense_rank": semanticRank[h.chunk.id].map { $0 as Any } ?? NSNull(),
+                        "fused_rank": tracePreRank[h.chunk.id].map { $0 as Any } ?? NSNull(),
+                        "final_score": h.combinedScore,
+                        "term_coverage": h.termCoverage
+                    ]
+                    if let a = traceAlign[h.chunk.id] { e["maxsim"] = a }
+                    return e
+                }
+            ]
+        }
+        return finalHits
     }
 }

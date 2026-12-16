@@ -1031,16 +1031,24 @@ final class OrmmaAppState {
             }
             do {
                 let shouldSaveHistory = self.historyRetention != .off
-                let result = try await answerEngine.ask(
-                    question: query,
-                    kindFilter: kindFilter,
-                    folderIdFilter: folderFilter,
-                    documentIdsFilter: docIdsFilter,
-                    llmConfig: activeLLMConfig,
-                    saveToHistory: shouldSaveHistory,
-                    onPreliminaryHits: prelimHandler,
-                    onPartialStream: streamHandler
-                )
+                // Hidden diagnostic: set ORMMA_ANSWER_TRACE=/path/to/trace.jsonl to append one trace line per answer.
+                let traceFile = ProcessInfo.processInfo.environment["ORMMA_ANSWER_TRACE"]
+                let answerTrace: AnswerTrace? = (traceFile?.isEmpty ?? true) ? nil : AnswerTrace()
+                let result = try await AnswerTrace.$current.withValue(answerTrace) {
+                    try await answerEngine.ask(
+                        question: query,
+                        kindFilter: kindFilter,
+                        folderIdFilter: folderFilter,
+                        documentIdsFilter: docIdsFilter,
+                        llmConfig: activeLLMConfig,
+                        saveToHistory: shouldSaveHistory,
+                        onPreliminaryHits: prelimHandler,
+                        onPartialStream: streamHandler
+                    )
+                }
+                if let answerTrace, let traceFile {
+                    answerTrace.appendLine(toFile: traceFile, question: query, mode: "app")
+                }
                 guard !Task.isCancelled, self.activeSearchId == searchId else { return }
                 self.currentAnswer = result
                 if result.hasGroundedPassages, let first = result.citations.first {

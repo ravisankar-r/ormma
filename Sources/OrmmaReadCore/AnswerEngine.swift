@@ -643,6 +643,7 @@ public struct AnswerEngine: Sendable {
         }
 
         if overallStats.documentCount == 0 || (allowedFolderIds != nil && scopedStats.documentCount == 0) {
+            AnswerTrace.decide(rule: overallStats.documentCount == 0 ? "empty_library" : "no_shared_documents", status: overallStats.documentCount == 0 ? "emptyLibrary" : "notFound", engine: "extractive")
             return AnswerResult(
                 question: cleanedQuestion,
                 status: overallStats.documentCount == 0 ? .emptyLibrary : .notFound,
@@ -660,6 +661,7 @@ public struct AnswerEngine: Sendable {
 
         try Task.checkCancellation()
 
+        let traceSearchStart = AnswerTrace.start()
         let rawHits = try await searchEngine.search(
             query: cleanedQuestion,
             kindFilter: kindFilter,
@@ -668,10 +670,17 @@ public struct AnswerEngine: Sendable {
             documentIdsFilter: documentIdsFilter,
             limit: 18
         )
+        AnswerTrace.stop("search_total", since: traceSearchStart)
 
         // Withhold any passage containing prompt-injection directives as a whole (SEC-05/06).
         // Never trim an injection while keeping surrounding attacker-planted text.
         let hits: [SearchHit] = rawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
+        if AnswerTrace.isActive {
+            let kept = Set(hits.map(\.chunk.id))
+            for h in rawHits where !kept.contains(h.chunk.id) {
+                AnswerTrace.gate("injection_filter", chunk: h.chunk.id, outcome: "reject")
+            }
+        }
 
         // P1-8: Emit instant preliminary source matches (<100 ms) so the UI renders immediate feedback while reranking.
         if let onPreliminaryHits, !hits.isEmpty {
@@ -719,6 +728,13 @@ public struct AnswerEngine: Sendable {
                 return analyzed.quotedPhrases.allSatisfy { hay.contains(IndexCryptoStore.foldToken($0)) }
             }
             let genPool = selectDiverseHits(from: quotedFiltered, maxTotal: 4, maxPerDocument: 2)
+            if AnswerTrace.isActive {
+                let kept = Set(quotedFiltered.map(\.chunk.id))
+                for h in hits where !kept.contains(h.chunk.id) {
+                    AnswerTrace.gate("quoted_phrase", chunk: h.chunk.id, outcome: "reject", ["path": "generator_pool"])
+                }
+                AnswerTrace.note("generator_pool_chunk_ids", genPool.map(\.chunk.id))
+            }
             if !genPool.isEmpty {
                 let genCitations: [Citation] = genPool.enumerated().map { idx, hit in
                     Citation(
@@ -730,6 +746,10 @@ public struct AnswerEngine: Sendable {
                 }
                 try Task.checkCancellation()
 
+                AnswerTrace.recordReaderInput {
+                    ["path": "generator", "passages": genCitations.map { ["chunk_id": $0.chunk.id, "quote": $0.quote, "text": $0.chunk.text] as [String: Any] }]
+                }
+                let traceGenStart = AnswerTrace.start()
                 let rawGenOutput: String?
                 let usedEngine: AnswerEngineKind
                 if canUseAppleFM, let fmGen = generator as? any OnDeviceFoundationModelGenerator {
@@ -752,9 +772,14 @@ public struct AnswerEngine: Sendable {
                     usedEngine = .extractive
                 }
 
+                AnswerTrace.stop("generation", since: traceGenStart)
+                AnswerTrace.recordGenerator {
+                    ["engine": canUseAppleFM ? "apple_fm" : "ollama", "raw_output": rawGenOutput.map { $0 as Any } ?? NSNull()]
+                }
                 if let llmOutput = rawGenOutput {
                     let normalizedUpper = llmOutput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                     if normalizedUpper == "NOT_FOUND" || normalizedUpper.hasPrefix("NOT_FOUND") {
+                        AnswerTrace.decide(rule: "generator_not_found", status: "notFound", engine: canUseAppleFM ? "apple_fm" : "ollama")
                         let abstained = AnswerResult(
                             question: cleanedQuestion,
                             status: .notFound,
@@ -775,6 +800,7 @@ public struct AnswerEngine: Sendable {
                         self.verifyQuoteWithinItemScope(chunk: chunk, quote: quote, analyzed: analyzed)
                     }) {
                     case .verified(let text, let segments, let usedCitations):
+                        AnswerTrace.decide(rule: "generator_verified", status: "answered", engine: canUseAppleFM ? "apple_fm" : "ollama")
                         let result = AnswerResult(
                             question: cleanedQuestion,
                             status: .answered,
@@ -789,6 +815,7 @@ public struct AnswerEngine: Sendable {
                         if saveToHistory { try? await database.saveHistory(result) }
                         return result
                     case .abstained:
+                        AnswerTrace.decide(rule: "generator_abstained", status: "notFound", engine: canUseAppleFM ? "apple_fm" : "ollama")
                         let abstained = AnswerResult(
                             question: cleanedQuestion,
                             status: .notFound,
@@ -804,6 +831,7 @@ public struct AnswerEngine: Sendable {
                         if saveToHistory { try? await database.saveHistory(abstained) }
                         return abstained
                     case .invalid:
+                        AnswerTrace.gate("generator_verification", outcome: "fallback", ["to": "extractive_reader"])
                         // Unparseable or failed mechanical quote/scope verification -> fall back to extractive QA reader.
                         break
                     }
@@ -823,12 +851,14 @@ public struct AnswerEngine: Sendable {
         }
 
         let adjacentByChunkId = (try? await database.fetchAdjacentChunkTexts(for: Array(hits.prefix(12)).map(\.chunk))) ?? [:]
+        let traceReadStart = AnswerTrace.start()
         var grounding = selectGroundedOutcomes(
             hits: hits,
             analyzed: analyzed,
             corpusDocumentCount: scopedStats.documentCount,
             adjacentByChunkId: adjacentByChunkId
         )
+        AnswerTrace.stop("read_and_gates", since: traceReadStart)
 
         // P5 + 1b: General multi-part, comparative, sum & delta decomposition.
         // Evaluates EVERY sub-part independently:
@@ -899,11 +929,13 @@ public struct AnswerEngine: Sendable {
 
             if !mergedDirect.isEmpty {
                 if missingSubQueries.isEmpty {
+                    AnswerTrace.gate("dual_query_decomposition", outcome: "pass", ["sub_queries": subQueries, "merged_chunk_ids": mergedDirect.map(\.hit.chunk.id)])
                     grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
                     if subQuotes.count == 2 {
                         decomposedSubQuotes = (subQuotes[0], subQuotes[1])
                     }
                 } else if grounding.directCandidates.count < 2 {
+                    AnswerTrace.gate("dual_query_decomposition", outcome: "demote", ["missing_sub_queries": missingSubQueries, "merged_chunk_ids": mergedDirect.map(\.hit.chunk.id)])
                     grounding = GroundingOutcome(directCandidates: mergedDirect, relevantPassages: [])
                     missingPartNotice = "Not found in your indexed files: \(missingSubQueries.joined(separator: "; "))"
                 }
@@ -916,8 +948,16 @@ public struct AnswerEngine: Sendable {
         let orderedCandidates = applyRecencyConflictOrdering(grounding.directCandidates, analyzed: analyzed)
         let groundedCandidates = orderedCandidates.candidates
         let detectedConflictNote = orderedCandidates.conflictNote
+        if detectedConflictNote != nil {
+            AnswerTrace.gate("recency_conflict_ordering", outcome: "demote", ["order": groundedCandidates.map(\.hit.chunk.id)])
+        }
 
         if groundedCandidates.isEmpty {
+            AnswerTrace.decide(
+                rule: grounding.relevantPassages.isEmpty ? "no_grounded_candidates_not_found" : "no_grounded_candidates_relevant_passages",
+                status: grounding.relevantPassages.isEmpty ? "notFound" : "relevantPassages",
+                engine: "extractive"
+            )
             if !grounding.relevantPassages.isEmpty {
                 let scopedMap = Dictionary(uniqueKeysWithValues: grounding.relevantPassages.map { ($0.hit.chunk.id, $0.scopedText) })
                 let diverseTopical = selectDiverseHits(from: grounding.relevantPassages.map(\.hit), maxTotal: 4, maxPerDocument: 2)
@@ -1036,6 +1076,7 @@ public struct AnswerEngine: Sendable {
         }
 
         if synthesized.segments.isEmpty || synthesized.usedCitations.isEmpty {
+            AnswerTrace.decide(rule: "empty_synthesis_not_found", status: "notFound", engine: "extractive")
             let notFoundResult = AnswerResult(
                 question: cleanedQuestion,
                 status: .notFound,
@@ -1054,6 +1095,7 @@ public struct AnswerEngine: Sendable {
             return notFoundResult
         }
 
+        AnswerTrace.decide(rule: "extractive_answered", status: "answered", engine: "extractive")
         let result = AnswerResult(
             question: cleanedQuestion,
             status: .answered,
@@ -1224,12 +1266,14 @@ public struct AnswerEngine: Sendable {
             if !analyzed.isMultiSubject, scoredCount >= 3,
                let best = accepted.max(by: { $0.margin < $1.margin }),
                best.margin >= 5.5 && (concreteQueryTerms.isEmpty || best.matchedConcreteCount > 0) {
+                AnswerTrace.gate("early_exit", chunk: hit.chunk.id, outcome: "exit", ["best_margin": best.margin, "scored": scoredCount, "stopped_before_rank": (hits.firstIndex(where: { $0.chunk.id == hit.chunk.id }) ?? -1) + 1])
                 break
             }
             // 2) Fast "not found" exit (keeps p95 <= 1 s): if top 3 scored passages are all deeply negative
             //    and the next candidate's retrieval score has already dropped off, stop scanning tail noise.
             if !analyzed.isMultiSubject, scoredCount >= 3, accepted.isEmpty,
                maxMarginSeen <= -3.0, hit.combinedScore < 0.45 {
+                AnswerTrace.gate("fast_not_found", chunk: hit.chunk.id, outcome: "exit", ["max_margin_seen": maxMarginSeen, "retrieval_score": hit.combinedScore, "scored": scoredCount])
                 break
             }
 
@@ -1245,7 +1289,10 @@ public struct AnswerEngine: Sendable {
             // Hard check 1: explicit user-quoted phrases must appear verbatim.
             if !analyzed.quotedPhrases.isEmpty {
                 let allQuotedMatch = analyzed.quotedPhrases.allSatisfy { fullSearchable.contains(IndexCryptoStore.foldToken($0)) }
-                if !allQuotedMatch { continue }
+                if !allQuotedMatch {
+                    AnswerTrace.gate("quoted_phrase", chunk: chunk.id, outcome: "reject", ["phrases": analyzed.quotedPhrases])
+                    continue
+                }
             }
 
             // Hard check 2: strict personal names and alphanumeric codes (e.g. model/booking IDs)
@@ -1254,6 +1301,7 @@ public struct AnswerEngine: Sendable {
                 !containsTermOrStem(tok, inFolded: fullSearchable, tokens: fullTokens, stems: fullStems)
             }
             if requireAllEntities && missingStrict {
+                AnswerTrace.gate("strict_names_codes", chunk: chunk.id, outcome: "reject", ["required": Array(strictLexical).sorted()])
                 continue
             }
 
@@ -1270,6 +1318,7 @@ public struct AnswerEngine: Sendable {
                     ? strictPeriodVersionAnchors.contains(where: anchorMatches)
                     : strictPeriodVersionAnchors.allSatisfy(anchorMatches)
                 if !periodMatches {
+                    AnswerTrace.gate("year_quarter_version", chunk: chunk.id, outcome: "reject", ["anchors": Array(strictPeriodVersionAnchors).sorted()])
                     continue
                 }
             }
@@ -1290,7 +1339,14 @@ public struct AnswerEngine: Sendable {
                 passage: chunk.text,
                 header: qaHeader
             ) else {
+                AnswerTrace.gate("reader_no_result", chunk: chunk.id, outcome: "reject")
                 continue
+            }
+            AnswerTrace.recordReaderInput {
+                ["chunk_id": chunk.id, "document": chunk.documentTitle, "locator": chunk.locator, "header": qaHeader, "passage": chunk.text, "retrieval_rank": (hits.firstIndex(where: { $0.chunk.id == chunk.id }) ?? -1) + 1, "retrieval_score": hit.combinedScore]
+            }
+            AnswerTrace.recordReaderOutput {
+                Self.traceReaderOutput(qaRes, chunkId: chunk.id, reread: false)
             }
 
             // Post-span structural item-scope verification (P1):
@@ -1308,6 +1364,7 @@ public struct AnswerEngine: Sendable {
                     requireAllEntitiesInSinglePassage: true
                 ) else {
                     // Required entities never co-occur in any single structural block (cross-item trap).
+                    AnswerTrace.gate("item_scope_cooccurrence", chunk: chunk.id, outcome: "reject", ["entities": Array(allEntitiesSet).sorted()])
                     continue
                 }
                 effectiveScope = resolved.scopedText
@@ -1323,9 +1380,12 @@ public struct AnswerEngine: Sendable {
                             passage: effectiveScope,
                             header: scopedHeader
                         ) else {
+                            AnswerTrace.gate("sibling_block_reread", chunk: chunk.id, outcome: "reject")
                             continue
                         }
+                        AnswerTrace.gate("sibling_block_reread", chunk: chunk.id, outcome: "rescue", ["note": "span came from a sibling block; re-read inside the target item"])
                         qaRes = reRead
+                        AnswerTrace.recordReaderOutput { Self.traceReaderOutput(reRead, chunkId: chunk.id, reread: true) }
                     }
                 }
             } else if requireAllEntities && allEntitiesSet.isEmpty && !analyzed.concreteSubjectNouns.isEmpty {
@@ -1349,6 +1409,8 @@ public struct AnswerEngine: Sendable {
                         ) {
                             qaRes = reRead
                             effectiveScope = resolved.scopedText
+                            AnswerTrace.gate("sibling_block_reread", chunk: chunk.id, outcome: "rescue", ["note": "span came from a sibling block; re-read inside the target item"])
+                            AnswerTrace.recordReaderOutput { Self.traceReaderOutput(reRead, chunkId: chunk.id, reread: true) }
                         }
                     } else {
                         effectiveScope = resolved.scopedText
@@ -1378,6 +1440,7 @@ public struct AnswerEngine: Sendable {
                         && containsTermStemOrMorph(term, inFolded: fullChunkFolded, tokens: fullChunkTokens, stems: fullChunkStems)
                 }
                 if askedTermLivesOnlyInSibling {
+                    AnswerTrace.gate("sibling_block_property", chunk: chunk.id, outcome: "reject", ["terms": Array(concreteQueryTerms).sorted()])
                     continue
                 }
             }
@@ -1409,6 +1472,7 @@ public struct AnswerEngine: Sendable {
                     }
                 }
                 if isCrossDocCompoundSplit {
+                    AnswerTrace.gate("cross_document_compound_split", chunk: chunk.id, outcome: "reject", ["compounds": analyzed.adjacentNounCompounds.map { "\($0.0) \($0.1)" }])
                     continue
                 }
             }
@@ -1440,6 +1504,7 @@ public struct AnswerEngine: Sendable {
                     }
                 }
                 if concreteLivesInOtherDoc {
+                    AnswerTrace.gate("off_topic_guard", chunk: chunk.id, outcome: "reject", ["reason": "concrete term lives in another top document", "terms": Array(concreteQueryTerms).sorted()])
                     continue
                 }
                 let paraphraseMarginFloor = isMultilingualQA ? 3.5 : 4.5
@@ -1455,8 +1520,12 @@ public struct AnswerEngine: Sendable {
                     // (prevents E5 high-baseline ~0.82 cosine from passing off-topic documents with 0 term overlap).
                     let cosRescue = !wasNarrowedByScope && hit.semanticScore >= 0.87 && qaRes.margin >= 2.5
                     if bodyAlign.meanSim < 0.48 && !cosRescue {
+                        AnswerTrace.gate("off_topic_guard", chunk: chunk.id, outcome: "reject", ["reason": "zero term overlap and weak maxsim", "mean_sim": bodyAlign.meanSim, "cos_rescue": cosRescue, "margin": qaRes.margin])
                         continue
                     }
+                    AnswerTrace.gate("off_topic_guard", chunk: chunk.id, outcome: "rescue", ["mean_sim": bodyAlign.meanSim, "cos_rescue": cosRescue])
+                } else {
+                    AnswerTrace.gate("off_topic_guard", chunk: chunk.id, outcome: "rescue", ["reason": "strong paraphrase", "margin": qaRes.margin, "semantic": hit.semanticScore])
                 }
             }
 
@@ -1479,6 +1548,7 @@ public struct AnswerEngine: Sendable {
                         containsTermStemOrMorph($0, inFolded: scopeSearchable, tokens: scopeTokens, stems: scopeStems)
                     }
                     if !anyAttrMatches && qaRes.margin < 7.5 {
+                        AnswerTrace.gate("card_attribute_guard", chunk: chunk.id, outcome: "reject", ["attributes": askedCardAttrs, "margin": qaRes.margin])
                         continue
                     }
                 }
@@ -1501,6 +1571,7 @@ public struct AnswerEngine: Sendable {
                         chosenSpanText = betterSpan.answerText
                         chosenSpanRange = betterSpan.passageCharRange
                         chosenSpanMargin = betterSpan.margin
+                        AnswerTrace.gate("expected_shape_runner_up", chunk: chunk.id, outcome: "rescue", ["shape": analyzed.expectedShape.rawValue, "span": betterSpan.answerText, "margin": betterSpan.margin])
                     }
                 }
             }
@@ -1557,17 +1628,28 @@ public struct AnswerEngine: Sendable {
                 break
             }
 
+            if AnswerTrace.isActive, analyzed.expectedShape != .person, analyzed.expectedShape != .reason, analyzed.expectedShape != .general {
+                AnswerTrace.gate(
+                    lacksAskedValueKind ? "wrong_kind" : "expected_shape_adjustment",
+                    chunk: chunk.id,
+                    outcome: lacksAskedValueKind ? "veto" : (effectiveMargin < chosenSpanMargin ? "demote" : "pass"),
+                    ["shape": analyzed.expectedShape.rawValue, "span": chosenSpanText, "margin_before": chosenSpanMargin, "margin_after": effectiveMargin]
+                )
+            }
+
             // Month temporal anchor check (years/quarters/versions already hard-checked above).
             if requireAllEntities && !temporalAnchors.isEmpty {
                 let hasTemporal = temporalAnchors.allSatisfy { fullSearchable.contains($0) }
                 if !hasTemporal {
                     effectiveMargin -= 3.5
+                    AnswerTrace.gate("missing_month", chunk: chunk.id, outcome: "demote", ["anchors": Array(temporalAnchors).sorted(), "penalty": 3.5])
                 }
             }
 
             // Deprioritize Table-of-Contents / cover-page pointers vs actual body passages
             if isTOCOrIntroChunk(chunk.text) {
                 effectiveMargin -= 3.0
+                AnswerTrace.gate("table_of_contents", chunk: chunk.id, outcome: "demote", ["penalty": 3.0])
             }
 
             // Possessive ownership check (e.g. "Tom's passport" must not match "Maya's passport")
@@ -1575,7 +1657,10 @@ public struct AnswerEngine: Sendable {
                 let ownerMatched = analyzed.possessiveRelations.allSatisfy { rel in
                     containsTermOrStem(rel.owner, inFolded: scopeSearchable, tokens: scopeTokens, stems: scopeStems)
                 }
-                if !ownerMatched { continue }
+                if !ownerMatched {
+                    AnswerTrace.gate("possessive_owner", chunk: chunk.id, outcome: "reject", ["owners": analyzed.possessiveRelations.map(\.owner)])
+                    continue
+                }
             }
 
             let matchedEntities = allEntitiesSet.filter {
@@ -1603,6 +1688,12 @@ public struct AnswerEngine: Sendable {
             let strongDirectEvidence = isMultilingualQA && !wasNarrowedByScope
                 && concreteCoverage >= 0.65 && hit.combinedScore >= 0.70
             let minMargin = strongDirectEvidence ? -1.4 : (isMultilingualQA ? 0.5 : (analyzed.language == .english ? 0.5 : 1.0))
+            AnswerTrace.gate(
+                "minimum_margin",
+                chunk: chunk.id,
+                outcome: (effectiveMargin >= minMargin && !chosenSpanText.isEmpty && !lacksAskedValueKind) ? "pass" : "reject",
+                ["effective_margin": effectiveMargin, "min_margin": minMargin, "span": chosenSpanText, "lacks_asked_value_kind": lacksAskedValueKind, "strong_direct_evidence": strongDirectEvidence]
+            )
             if effectiveMargin >= minMargin && !chosenSpanText.isEmpty && !lacksAskedValueKind {
                 let rankScore = effectiveMargin
                     + (0.85 * hit.combinedScore)
@@ -1622,11 +1713,13 @@ public struct AnswerEngine: Sendable {
             } else if (exploratoryQuery && (effectiveMargin >= -2.5 || hit.combinedScore >= 0.45))
                         || (!chosenSpanText.isEmpty && effectiveMargin >= -0.8 && hit.combinedScore >= 0.50) {
                 relevantPool.append((hit: hit, scopedText: effectiveScope, score: effectiveMargin + hit.combinedScore))
+                AnswerTrace.gate("relevant_passages_pool", chunk: chunk.id, outcome: "demote", ["effective_margin": effectiveMargin])
             }
         }
 
         // If exploratory/topical query had no crisp single span, surface relevant passages cleanly.
         if accepted.isEmpty && !relevantPool.isEmpty {
+            AnswerTrace.gate("relevant_passages_demotion", outcome: "demote", ["pool_chunk_ids": relevantPool.map(\.hit.chunk.id)])
             let sortedRel = relevantPool.sorted { $0.score > $1.score }
             return GroundingOutcome(
                 directCandidates: [],
@@ -1640,6 +1733,11 @@ public struct AnswerEngine: Sendable {
         let filteredAccepted = hasDirectConcreteMatch
             ? accepted.filter { $0.matchedConcreteCount > 0 }
             : accepted
+        if hasDirectConcreteMatch {
+            for c in accepted where c.matchedConcreteCount == 0 {
+                AnswerTrace.gate("zero_overlap_paraphrase_drop", chunk: c.hit.chunk.id, outcome: "reject")
+            }
+        }
 
         // Rank accepted candidates by adjusted QA margin + retrieval score.
         let sorted = filteredAccepted.sorted { $0.adjustedScore > $1.adjustedScore }
@@ -1655,6 +1753,7 @@ public struct AnswerEngine: Sendable {
                a.adjustedScore - b.adjustedScore < 1.0,
                Self.normalizeWS(a.spanText).lowercased() != Self.normalizeWS(b.spanText).lowercased(),
                Self.extractDocumentDate(for: a.hit.chunk) == nil || Self.extractDocumentDate(for: b.hit.chunk) == nil {
+                AnswerTrace.gate("two_documents_disagree", outcome: "demote", ["a": a.hit.chunk.id, "b": b.hit.chunk.id, "a_span": a.spanText, "b_span": b.spanText])
                 return GroundingOutcome(
                     directCandidates: [],
                     relevantPassages: sorted.map { ($0.hit, $0.scopedText) }
@@ -1665,6 +1764,12 @@ public struct AnswerEngine: Sendable {
         let finalRanked: [QACandidate]
         if !analyzed.isMultiSubject, let top = sorted.first {
             finalRanked = sorted.filter { $0.margin >= top.margin - 2.5 && $0.adjustedScore >= top.adjustedScore - 2.5 }
+            if AnswerTrace.isActive {
+                let kept = Set(finalRanked.map(\.hit.chunk.id))
+                for c in sorted where !kept.contains(c.hit.chunk.id) {
+                    AnswerTrace.gate("runner_up_pruning", chunk: c.hit.chunk.id, outcome: "reject", ["margin": c.margin, "top_margin": top.margin, "adjusted": c.adjustedScore, "top_adjusted": top.adjustedScore])
+                }
+            }
         } else {
             finalRanked = sorted
         }
@@ -1711,6 +1816,19 @@ public struct AnswerEngine: Sendable {
             },
             relevantPassages: []
         )
+    }
+
+    private static func traceReaderOutput(_ r: CoreMLExtractiveQAReader.SpanResult, chunkId: Int64, reread: Bool) -> [String: Any] {
+        [
+            "chunk_id": chunkId,
+            "reread": reread,
+            "span": r.answerText,
+            "margin": r.margin,
+            "span_score": r.spanScore,
+            "null_score": r.nullScore,
+            "from_header": r.fromHeader,
+            "runner_up_spans": r.topSpans.dropFirst().map { ["span": $0.answerText, "margin": $0.margin] as [String: Any] }
+        ]
     }
 
     /// Expands a QA reader's extracted span to its enclosing verbatim sentence/line inside `scopedText` (P10).
