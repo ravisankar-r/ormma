@@ -262,5 +262,5 @@ struct OrmmaApp: App {
 
 /// Project links shown in the app. Set the repository URL here once.
 enum ProjectLinks {
-    static let repository = URL(string: "https://github.com/OWNER/ormma")!
+    static let repository = URL(string: "https://github.com/ravisankar-r/ormma")!
 }
