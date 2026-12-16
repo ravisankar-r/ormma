@@ -62,7 +62,7 @@ Deciding rules: `extractive_answered`, `no_grounded_candidates_relevant_passages
 ## Known gaps
 
 - Per-gate records exist for the QA-reader path (the one used when the reader model is present). The older
-  cross-encoder and word-similarity paths (`selectGroundedWithCrossEncoder`, `selectGroundedHits`) record
+  cross-encoder (no cross-encoder model is shipped) and word-similarity paths (`selectGroundedWithCrossEncoder`, `selectGroundedHits`) record
   retrieval and the final outcome but not their inner gates.
 - For `notFound` the deciding rule names the stage; the cause is in `gates` and `gate_counts`.
 - The `mcp` payload excludes anything `ormma-mcp` adds outside `ask_library` (audit log, session chunk ids).

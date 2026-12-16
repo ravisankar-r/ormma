@@ -1,4 +1,4 @@
-# Ormma Security Architecture & Independent Verification
+# Ormma Security Architecture & Verification
 
 Ormma treats local files, emails, and saved web pages as untrusted input and makes every security claim independently verifiable on your Mac.
 
@@ -15,7 +15,9 @@ Ormma treats local files, emails, and saved web pages as untrusted input and mak
 | **Governed MCP (`ormma-mcp`)** | Opens `index.sqlite` strictly read-only (`SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON`), enforces per-folder opt-in (default OFF), exposes relative paths only, restricts `read_passage` to chunk IDs returned in the same session, and appends every call atomically to `mcp-audit.jsonl`. |
 
 ### Threat Model Note: Local Key File
-Ormma stores its 256-bit key in `index.sqlite.key` (mode `0600`, excluded from Time Machine backups) rather than the macOS Keychain so the separate `ormma-mcp` helper can run headlessly without triggering repeated Keychain password dialogs. This complements macOS FileVault by preventing plaintext leakage in `strings`, Spotlight, accidental backups, or copied index files, while assuming your macOS user account itself is trusted.
+Ormma stores its 256-bit key in `index.sqlite.key` (mode `0600`, excluded from Time Machine backups) rather than the macOS Keychain, so the separate `ormma-mcp` helper can run headlessly without repeated Keychain prompts.
+
+The key sits **next to** the encrypted index, in the same folder. That protects against partial copies (for example, someone obtaining only `index.sqlite`) and against plaintext leaking into `strings`, Spotlight or backups of the index file alone. It does **not** protect against anyone or any process that can read the whole `~/Library/Application Support/Ormma/` folder: with both files they can decrypt the index. Ormma assumes your macOS user account is trusted, and relies on FileVault and your account permissions for the rest.
 
 ## 2. Verify It Yourself
 
@@ -35,20 +37,22 @@ Expected output: **empty** (exit code 1).
 
 ### Verify Code Signatures, Hardened Runtime & XPC Sandbox
 ```bash
-codesign --verify --deep --strict --verbose=2 /Applications/Ormma.app
-codesign -d --entitlements :- /Applications/Ormma.app/Contents/XPCServices/OrmmaParser.xpc
-codesign -d --entitlements :- /Applications/Ormma.app/Contents/MacOS/ormma-mcp
+codesign --verify --deep --strict --verbose=2 dist/Ormma.app
+codesign -d --entitlements :- dist/Ormma.app/Contents/XPCServices/OrmmaParser.xpc
+codesign -d --entitlements :- dist/Ormma.app/Contents/MacOS/ormma-mcp
 ```
 Expected for `OrmmaParser.xpc`: `com.apple.security.app-sandbox = true`, no `network.client`, no `files.user-selected`.
 
 ### Verify Universal Architecture (Apple Silicon + Intel)
 ```bash
-lipo -info /Applications/Ormma.app/Contents/MacOS/Ormma \
-           /Applications/Ormma.app/Contents/MacOS/ormma-mcp \
-           /Applications/Ormma.app/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser
+lipo -info dist/Ormma.app/Contents/MacOS/Ormma \
+           dist/Ormma.app/Contents/MacOS/ormma-mcp \
+           dist/Ormma.app/Contents/XPCServices/OrmmaParser.xpc/Contents/MacOS/OrmmaParser
 ```
 Expected: `Architectures in the fat file: ... are: x86_64 arm64`.
 
-## 3. Responsible Disclosure
+## 3. Reporting a Vulnerability
 
-If you discover a security vulnerability in Ormma, please email **security@ormma.app** with reproduction steps. We will acknowledge within 48 hours and coordinate a fix before public disclosure.
+Please report security issues through GitHub private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability**. Include reproduction steps and the commit you tested. Please do not file public issues for undisclosed vulnerabilities.
+
+Ormma is maintained by one person in spare time, so there is no fixed response time. Reports are read and answered as soon as possible.

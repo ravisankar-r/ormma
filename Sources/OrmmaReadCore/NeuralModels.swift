@@ -620,9 +620,8 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
     }
 }
 
-/// On-device CoreML Cross-Encoder Reranker supporting:
-///   - `BAAI/bge-reranker-base` (12-layer 768-dim RAG reranker, XLM-R SentencePiece + mmap'd `.emb4` split-embedding)
-///   - Legacy `cross-encoder/ms-marco-MiniLM-L-6-v2` (6-layer, BERT WordPiece)
+/// On-device CoreML Cross-Encoder Reranker loader. No cross-encoder model is shipped or downloaded by the
+/// export script; this code path only runs if a compatible `OrmmaCrossEncoder.mlmodelc` is placed in the models folder.
 /// Scores `(query, passage)` pairs jointly with full transformer cross-attention.
 public final class CoreMLCrossEncoder: @unchecked Sendable {
     public static let shared = CoreMLCrossEncoder()

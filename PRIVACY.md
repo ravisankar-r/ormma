@@ -1,12 +1,10 @@
-# Ormma Privacy Policy
-
-*Effective Date: December 2026*
+# Ormma Privacy
 
 Ormma is built so your files stay on your Mac.
 
 ## 1. No Telemetry or Accounts
 
-- Ormma requires **no account**, **no sign-in**, and **no internet connection** to install, activate, index, or search.
+- Ormma requires **no account**, **no sign-in**, and **no internet connection** to install, index, or search.
 - Ormma collects **no analytics, telemetry, crash reports, usage metrics, or file metadata**.
 - Ormma contains **no third-party analytics SDKs, ad trackers, or remote crash reporters**.
 
@@ -21,10 +19,10 @@ Ormma is built so your files stay on your Mac.
 
 ## 3. When Any Network Connection Can Occur
 
-By default, Ormma makes **no** network connections. The only two exceptions are strictly opt-in or user-initiated:
+Ormma makes **no** network connections by default, and it has no update check, licence check or telemetry. The only network traffic it can produce is:
 
-1. **Optional Local LLM (Ollama)**: If you turn on **Settings → Local Model**, Ormma connects **only** to loopback (`127.0.0.1`, `localhost`, or `::1`) with HTTP redirects and system proxies disabled. Before sending any passage, Ormma queries `/api/show` and blocks models that route to remote cloud hosts.
-2. **Manual Update Check**: If you explicitly click **Help → Check for Updates…**, Ormma fetches `https://ormma.app/version.json` to compare the latest release version number. No device ID, license key, or library data is sent.
+1. **Optional local model server (Ollama today)**: If you turn on **Settings → Local Model**, Ormma connects **only** to loopback (`127.0.0.1`, `localhost`, or `::1`) with HTTP redirects and system proxies disabled. Before sending any passage, Ormma queries `/api/show` and blocks models that route to remote cloud hosts.
+2. **Links you click**: Opening a URL that appears in one of your own documents, or the project page in the Help menu, hands that URL to your default browser. Ormma itself does not fetch it.
 
 ## 4. Optional AI Assistant Sharing (MCP)
 
@@ -32,11 +30,10 @@ By default, Ormma makes **no** network connections. The only two exceptions are 
 - Only folders you explicitly toggle on in **Settings → AI Assistants** can be queried by `ormma-mcp`.
 - If you connect a cloud AI assistant (such as Claude Desktop or Cursor) to `ormma-mcp`, the passages that assistant requests are sent by that assistant to its cloud provider under that provider's privacy policy and terms. Ormma logs every request locally so you can audit or revoke folder access at any time.
 
-## 5. Purchases & Offline Licensing
+## 5. Open Source
 
-- Checkout and tax handling are processed by our payment partner under their privacy policy.
-- You receive a cryptographically signed Ed25519 license file (`.ormmalicense`) that Ormma verifies **100% offline** using an embedded public key. Ormma never phones home to validate your license.
+Ormma is free, open-source software under the MIT licence. There is no purchase, licence key, account or trial limit. You can read, build and audit the code yourself.
 
-## 6. Contact
+## 6. Questions
 
-Questions about privacy? Email **support@ormma.app**.
+Open an issue on the project's GitHub page. For anything security-sensitive, see `SECURITY.md`.

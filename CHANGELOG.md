@@ -2,6 +2,13 @@
 
 All notable changes to Ormma are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Ormma is now open source under the MIT licence. There is no paid tier, licence key, trial limit or update service.
+- The only network traffic the app can produce is to a local model server on loopback, if you enable one.
+- Removed the licence, update-check and website code, and the release and notarisation tooling. `scripts/build-app.sh` builds an ad-hoc signed app with no Apple developer account.
+
 ## [1.0.0] — 2026-12-10
 
 ### Highlights
@@ -13,5 +20,3 @@ All notable changes to Ormma are documented in this file.
 - **Sandboxed XPC parsing (`OrmmaParser.xpc`)**: App-Sandboxed, zero-network, zero-filesystem parser helper with fail-closed error handling, hardened HTML/CSS hidden-text stripping, PDF invisible-text filtering, and ZIP-bomb guards.
 - **Governed MCP server (`ormma-mcp`)**: Read-only stdio MCP server for Claude Desktop, Cursor, and Claude Code with per-folder opt-in (off by default), one-click config installer with `.bak` backups, session-scoped `read_passage`, prompt-injection filtering, and atomic POSIX `O_APPEND` audit logging.
 - **Optional loopback-only local LLM synthesis (Ollama)**: Strictly restricted to `127.0.0.1` / `localhost` / `::1`, fail-closed `/api/show` locality check, verbatim quote-bound claim verification, and clean abstention handling.
-- **Offline Ed25519 perpetual licensing**: 250-file offline trial with one-time perpetual license activation (`.ormmalicense` drag-and-drop or paste key) and zero phone-home checks.
-- **Strictly manual update check**: `Help → Check for Updates…` checks `ormma.app/version.json` only when clicked.

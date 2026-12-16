@@ -8,7 +8,6 @@ Ormma indexes the folders you choose entirely on your Mac, covering Markdown and
 - **Encrypted local index**: Extracted text, metadata, and history are encrypted at rest with AES-256-GCM using a local `0600` key file excluded from Time Machine backups, paired with a blind-indexed (HMAC-SHA256) contentless SQLite FTS5 index.
 - **Sandboxed parsing**: Untrusted formats are parsed inside a dedicated App-Sandboxed XPC service (`OrmmaParser.xpc`) with no network or filesystem entitlements, reading only an already-opened read-only `FileHandle`.
 - **Governed MCP server (`ormma-mcp`)**: Opt-in per-folder sharing (**off by default**), read-only SQLite access, session-scoped `read_passage`, prompt-injection filtering, relative-only paths, and a local JSONL audit log. *(Note: when you opt in to share a folder with a cloud assistant like Claude Desktop or Cursor, passages that assistant requests are sent to its provider under that provider's terms; Ormma itself still makes no background network calls.)*
-- **One-time purchase, offline license**: Perpetual Ed25519 license verified locally, without an account, subscription, or license server.
 
 ---
 
@@ -28,9 +27,9 @@ swift test
 # Run the offline grounding & retrieval benchmark
 swift run ormma-eval
 
-# Build a universal (arm64 + x86_64) Ormma.app bundle + drag-to-Applications DMG
+# Build a universal (arm64 + x86_64) Ormma.app bundle (ad-hoc signed)
 chmod +x scripts/build-app.sh
-./scripts/build-app.sh --universal --dmg
+./scripts/build-app.sh --universal
 
 # Launch Ormma
 open dist/Ormma.app
@@ -76,7 +75,7 @@ open dist/Ormma.app
 
 ## Documentation
 
-- [Privacy Policy](PRIVACY.md)
+- [Privacy](PRIVACY.md)
 - [Security & Verification Guide](SECURITY.md)
 - [Changelog](CHANGELOG.md)
-- [License & Terms](TERMS.md)
+- [License (MIT)](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md)
