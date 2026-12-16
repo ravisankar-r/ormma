@@ -2,7 +2,8 @@
 
 **Last updated:** 2026-12-14  
 **Current baseline (v1.2 Universal — `arm64` + `x86_64`, P0 + P1 + P2 complete):**
-- **Accuracy (`ormma-eval`, 90 questions):** 91.1% overall (93.3% dev / 86.7% held-out), 90.6% answerable, 3.3% confident-wrong, 7.8% false refusal, 100.0% Exact Locator Accuracy, 100.0% Recall@10, ALL security checks passed.
+- **Quality signal (independent held-out set, 2026-12-16):** at tag `eval-ready-2026-12-15-2`, **19 of 92 answerable questions answered correctly**, scored through the MCP `ask_library` path. This is the figure to track. The in-repo `ormma-eval` set below is a **smoke test only**: its corpus and questions were written alongside the code, so it is not a quality signal. It is kept to catch regressions and crashes, not to measure answer quality. Run answers headlessly with `ormma-eval ask` (see `docs/eval-ask.md`).
+- **Smoke test (`ormma-eval`, 90 questions, not a quality signal):** 91.1% overall (93.3% dev / 86.7% held-out), 90.6% answerable, 3.3% confident-wrong, 7.8% false refusal, 100.0% Exact Locator Accuracy, 100.0% Recall@10, ALL security checks passed.
 - **Test suite:** 55/55 unit tests passing (zero compiler warnings).
 - **Neural stack:** Split-embedding CoreML FP16 + mmap'd `.emb4` (`intfloat/multilingual-e5-small` + `BAAI/bge-reranker-base`) with sequence-bucketed batching (`predictions(fromBatch:)`) and single-subject early-exit reranking.
 - **Performance (2019 Intel Core i9 CPU):** `p50 = 1,007.5 ms` (-44% vs v1.0.0's `1,792.5 ms`), `6.6 passages/sec` indexing, background prewarm on launch, `SIMD16<Int8>` + 50k+ coarse IVF vector scan.

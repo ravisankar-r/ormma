@@ -77,7 +77,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "OrmmaEval",
-            dependencies: ["OrmmaCore"]
+            dependencies: ["OrmmaCore", "OrmmaLLM"]
         ),
         .executableTarget(
             name: "OrmmaStress",

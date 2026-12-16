@@ -64,6 +64,9 @@ struct EvalReport: Codable {
 struct OrmmaEvalMain {
     static func main() async {
         let args = CommandLine.arguments
+        if args.count > 1 && args[1] == "ask" {
+            exit(await AskCommand.run(Array(args.dropFirst(2))))
+        }
         let jsonOutput = args.contains("--json")
         if args.contains("--bench-100k") {
             await run100kScaleBenchmark()
@@ -80,9 +83,14 @@ struct OrmmaEvalMain {
             externalQuestions = args[idx + 1]
         }
 
-        let workDir = FileManager.default.temporaryDirectory
+        // Optional: keep the generated work dir (index + corpus + questions.jsonl) and dump raw answers.
+        var keepDir: String?
+        var dumpAnswersPath: String?
+        if let idx = args.firstIndex(of: "--keep-dir"), idx + 1 < args.count { keepDir = args[idx + 1] }
+        if let idx = args.firstIndex(of: "--dump-answers"), idx + 1 < args.count { dumpAnswersPath = args[idx + 1] }
+        let workDir = keepDir.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("ormma-eval-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: workDir) }
+        defer { if keepDir == nil { try? FileManager.default.removeItem(at: workDir) } }
 
         do {
             try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -103,6 +111,16 @@ struct OrmmaEvalMain {
                 corpusDir = workDir.appendingPathComponent("corpus", isDirectory: true)
                 questions = try buildFreshBenchmarkCorpus(at: corpusDir, workDir: workDir)
             }
+
+            if keepDir != nil {
+                var lines = ""
+                for q in questions {
+                    let o = try JSONSerialization.data(withJSONObject: ["id": q.id, "question": q.question], options: [.sortedKeys])
+                    lines += String(data: o, encoding: .utf8)! + "\n"
+                }
+                try lines.write(to: workDir.appendingPathComponent("questions.jsonl"), atomically: true, encoding: .utf8)
+            }
+            var dumpedAnswers = ""
 
             // 1. Measure indexing throughput & accurate post-checkpoint index density (PERF-17)
             let idxStart = DispatchTime.now()
@@ -160,6 +178,19 @@ struct OrmmaEvalMain {
                 let respData = await mcpHandler.handleMessageData(reqData) ?? Data()
                 let ms = Double(DispatchTime.now().uptimeNanoseconds - t0.uptimeNanoseconds) / 1_000_000.0
                 latenciesMs.append(ms)
+
+                if dumpAnswersPath != nil,
+                   let outer = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   let resObj = outer["result"] as? [String: Any],
+                   let content = resObj["content"] as? [[String: Any]],
+                   let firstText = content.first?["text"] as? String,
+                   let innerData = firstText.data(using: .utf8),
+                   var payload = try? JSONSerialization.jsonObject(with: innerData) as? [String: Any] {
+                    payload.removeValue(forKey: "elapsed_ms")
+                    if let line = try? JSONSerialization.data(withJSONObject: ["id": q.id, "payload": payload], options: [.sortedKeys]) {
+                        dumpedAnswers += String(data: line, encoding: .utf8)! + "\n"
+                    }
+                }
 
                 // Parse MCP JSON-RPC `result.content[0].text` payload
                 var found = false
@@ -233,6 +264,10 @@ struct OrmmaEvalMain {
                     let isWrong = found
                     outcomes.append(Outcome(q: q, recallHit: false, answered: found, correct: !isWrong, confidentWrong: isWrong, falseRefusal: false, passagesFallbackHit: false, totalCites: citationsJSON.count, validCites: validCites, locatorChecked: false, locatorMatched: false, citedLocators: citedLocs, answerSnippet: ansSnip))
                 }
+            }
+
+            if let dumpAnswersPath {
+                try dumpedAnswers.write(toFile: dumpAnswersPath, atomically: true, encoding: .utf8)
             }
 
             // 3. Automated security, privacy, and format-hygiene checks

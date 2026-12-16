@@ -1,0 +1,69 @@
+# `ormma-eval ask`: headless answers and per-answer trace
+
+Runs questions against an **existing** index and writes the exact `ask_library` payload for each.
+The index is opened read-only and is never written.
+
+```
+swift build -c release --product ormma-eval
+ormma-eval ask --db <index.sqlite> --questions <in.jsonl> --out <out.jsonl> \
+               [--trace <trace.jsonl>] [--mode app|mcp] [--generator none|ollama|apple]
+```
+
+- Models are found as usual (`ORMMA_MODELS_DIR`).
+- `--questions`: one JSON object per line, `{"id": "...", "question": "..."}`.
+- `--out`: one line per question, `{"id", "elapsed_s", "payload"}`. `payload` is the object `ask_library`
+  returns (built by `OrmmaMCPHandler.askLibraryPayload`, the same function `ormma-mcp` uses).
+  A failing question writes `{"id", "error"}` and the run continues.
+- `--mode mcp` builds the engine as `MCPServer.init` does (read-only, low-memory database, low-memory
+  embedder, no generator, no MaxSim re-rank) and only searches folders marked shared, like `ormma-mcp`.
+  If no folder is shared it returns the `no_shared_folders` payload.
+- `--mode app` (default) builds it as `AppState` does (full mode, shared embedder, MaxSim re-rank on)
+  and searches every folder. `--generator none` (default) passes no generator. `ollama` and `apple`
+  pass a `LocalLLMClient` with the matching `LocalLLMConfig`.
+- Apple Foundation Models are off by default (`LocalLLMConfig.preferAppleFoundationModels == false`).
+  `--generator apple` turns them on for the run.
+
+Other `ormma-eval` flags used for regression proofs: `--keep-dir <dir>` keeps the generated index, corpus and
+`questions.jsonl`; `--dump-answers <file>` writes each MCP payload (without `elapsed_ms`) as JSONL.
+
+## Trace
+
+Off unless `--trace <file>` is given. The app writes the same lines when it is started with the environment
+variable `ORMMA_ANSWER_TRACE=/path/trace.jsonl` (hidden; the main question box only).
+Tracing only reads values the engine already computes. Nothing is written when it is off.
+Implementation: `Sources/OrmmaReadCore/AnswerTrace.swift`, bound with a task-local so no signature changed.
+
+One JSON line per answer:
+
+| Field | Meaning |
+|---|---|
+| `id`, `question`, `mode`, `generator_setting`, `elapsed_s` | Request. |
+| `engine` | `extractive`, `apple_fm`, `ollama`, or `none`. |
+| `deciding_rule`, `status` | The rule or stage that decided the final result, and its status (`answered`, `relevantPassages`, `notFound`, `emptyLibrary`). `payload_status` is the MCP-level status. |
+| `retrieval[]` | One entry per search (the question, and each sub-question after decomposition): `hits[]` with `rank`, `chunk_id`, `keyword_bm25`, `keyword_rank`, `dense_cosine`, `dense_rank`, `fused_rank` (before re-rank), `final_score`, and `maxsim` (body/full mean and min similarity, blended score) when re-rank ran. |
+| `reader_input[]` | The passage (`chunk_id`, header, full text, retrieval rank and score) handed to the reader, or the generator pool. |
+| `reader_output[]` | Per passage read: best `span`, `margin`, `span_score`, `null_score`, `runner_up_spans[]`; `reread: true` marks a re-read inside a sibling-scoped block. |
+| `generator[]` | Raw generator output when a generator ran. |
+| `gates[]` | `{rule, chunk_id, outcome, detail}`. Outcomes: `reject`, `demote`, `veto`, `exit`, `rescue`, `fallback`, `pass`. |
+| `gate_counts` | Count per `rule:outcome`. |
+| `timings_ms` | `search_total`, `rerank` (inside search), `read_and_gates`, `generation`. |
+
+Gate rules recorded: `injection_filter`, `quoted_phrase`, `strict_names_codes`, `year_quarter_version`,
+`reader_no_result`, `item_scope_cooccurrence`, `sibling_block_reread`, `sibling_block_property`,
+`cross_document_compound_split`, `off_topic_guard`, `card_attribute_guard`, `expected_shape_runner_up`,
+`expected_shape_adjustment` / `wrong_kind`, `missing_month`, `table_of_contents`, `possessive_owner`,
+`minimum_margin`, `relevant_passages_pool`, `relevant_passages_demotion`, `zero_overlap_paraphrase_drop`,
+`two_documents_disagree`, `runner_up_pruning`, `early_exit`, `fast_not_found`, `dual_query_decomposition`,
+`recency_conflict_ordering`, `generator_verification`.
+Deciding rules: `extractive_answered`, `no_grounded_candidates_relevant_passages`,
+`no_grounded_candidates_not_found`, `empty_synthesis_not_found`, `generator_verified`,
+`generator_abstained`, `generator_not_found`, `empty_library`, `no_shared_documents`, `no_shared_folders`.
+
+## Known gaps
+
+- Per-gate records exist for the QA-reader path (the one used when the reader model is present). The older
+  cross-encoder and word-similarity paths (`selectGroundedWithCrossEncoder`, `selectGroundedHits`) record
+  retrieval and the final outcome but not their inner gates.
+- For `notFound` the deciding rule names the stage; the cause is in `gates` and `gate_counts`.
+- The `mcp` payload excludes anything `ormma-mcp` adds outside `ask_library` (audit log, session chunk ids).
+- The Quick Ask panel does not write traces.
