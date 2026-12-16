@@ -94,7 +94,7 @@ enum OrmmaTheme {
     static let readerProseFont = Font.system(.callout, design: .serif)
     /// System UI font with tabular digits for locators, dates, counts, and file paths.
     static let metaLabelFont = Font.caption.monospacedDigit().weight(.medium)
-    /// Monospace strictly for code/JSON snippets and license keys.
+    /// Monospace strictly for code and JSON snippets.
     static let monoCodeFont = Font.system(.caption, design: .monospaced)
     static let monoLabelFont = Font.caption.monospacedDigit().weight(.medium)
 }

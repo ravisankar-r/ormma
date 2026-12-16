@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Ormma's own code is MIT licensed (see `LICENSE`). The model weights are **not** stored in this repository. `scripts/export-coreml-models.py` downloads them from Hugging Face and converts them for local use. Each model keeps its own licence. The licences below come from the model cards as last known; this file was written without network access, so anything marked **verify** must be checked against the live model card before you redistribute a built app.
+Ormma's own code is MIT licensed (see `LICENSE`). The model weights are **not** stored in this repository. `scripts/export-models.sh` (which runs `scripts/export-coreml-models.py`) downloads them from Hugging Face and converts them for local use. `scripts/fetch-models.sh` downloads the converted result from a GitHub release. Each model keeps its own licence. The licences below come from the model cards as last known; this file was written without network access, so anything marked **verify** must be checked against the live model card before you redistribute a built app.
 
 | Model (Hugging Face) | Role | Licence | Conversion done by the script |
 | --- | --- | --- | --- |

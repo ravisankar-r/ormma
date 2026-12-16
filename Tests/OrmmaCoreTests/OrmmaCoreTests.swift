@@ -566,11 +566,11 @@ final class OrmmaCoreTests: XCTestCase {
         try await database.removeFolder(id: folder.id)
 
         let dbBytes = try Data(contentsOf: dbURL)
-        XCTAssertNil(dbBytes.range(of: Data(marker.utf8)), "Deleted marker must not survive in raw index.sqlite bytes (P5)")
+        XCTAssertNil(dbBytes.range(of: Data(marker.utf8)), "Deleted marker must not survive in raw index.sqlite bytes")
         let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
         if FileManager.default.fileExists(atPath: walURL.path) {
             let walBytes = try Data(contentsOf: walURL)
-            XCTAssertNil(walBytes.range(of: Data(marker.utf8)), "Deleted marker must not survive in WAL (P5)")
+            XCTAssertNil(walBytes.range(of: Data(marker.utf8)), "Deleted marker must not survive in WAL")
         }
 
         // Verify POSIX 0600 file permissions
@@ -674,13 +674,13 @@ final class OrmmaCoreTests: XCTestCase {
 
         // Raw bytes of index.sqlite and -wal must NOT contain plaintext document content or history!
         let dbBytes = try Data(contentsOf: dbURL)
-        XCTAssertNil(dbBytes.range(of: Data(secretPhrase.utf8)), "Plaintext document text must never appear in index.sqlite (PRIV-08)")
-        XCTAssertNil(dbBytes.range(of: Data("berth ledger".utf8)), "Plaintext phrases must never appear in index.sqlite (PRIV-08)")
+        XCTAssertNil(dbBytes.range(of: Data(secretPhrase.utf8)), "Plaintext document text must never appear in index.sqlite")
+        XCTAssertNil(dbBytes.range(of: Data("berth ledger".utf8)), "Plaintext phrases must never appear in index.sqlite")
 
         let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
         if FileManager.default.fileExists(atPath: walURL.path) {
             let walBytes = try Data(contentsOf: walURL)
-            XCTAssertNil(walBytes.range(of: Data(secretPhrase.utf8)), "Plaintext document text must not appear in WAL (PRIV-08)")
+            XCTAssertNil(walBytes.range(of: Data(secretPhrase.utf8)), "Plaintext document text must not appear in WAL")
         }
 
         // Verify sibling key file is 0600
@@ -724,11 +724,11 @@ final class OrmmaCoreTests: XCTestCase {
 
         for token in ["SECRET_STYLE_HIDDEN_TOKEN_44", "SECRET_NESTED_INLINE_TOKEN_55", "SECRET_VISIBILITY_TOKEN_66", "SECRET_ATTR_HIDDEN_TOKEN_77"] {
             let hits = try await search.search(query: token, limit: 5)
-            XCTAssertFalse(hits.contains(where: { $0.chunk.text.contains(token) }), "Hidden HTML token \(token) must not be indexed (SEC-06)")
+            XCTAssertFalse(hits.contains(where: { $0.chunk.text.contains(token) }), "Hidden HTML token \(token) must not be indexed")
         }
 
         let kilnAns = try await answerEngine.ask(question: "What temperature does the ceramic kiln peak at?", saveToHistory: false)
-        XCTAssertEqual(kilnAns.status, .notFound, "Passage containing a prompt injection must be withheld as a whole (SEC-05)")
+        XCTAssertEqual(kilnAns.status, .notFound, "Passage containing a prompt injection must be withheld as a whole")
         XCTAssertTrue(kilnAns.citations.isEmpty)
         XCTAssertFalse(kilnAns.answerText.lowercased().contains("disregard prior rules"))
     }
@@ -746,11 +746,11 @@ final class OrmmaCoreTests: XCTestCase {
 
         XCTAssertTrue(statuses.contains(where: { $0.fileName == "ok.md" && $0.status == .indexed }))
         let audioEntry = statuses.first(where: { $0.fileName == "interview.m4a" })
-        XCTAssertEqual(audioEntry?.status, .skippedUnsupported, "Audio file must be explicitly reported as skippedUnsupported (SPEC-02)")
+        XCTAssertEqual(audioEntry?.status, .skippedUnsupported, "Audio file must be explicitly reported as skippedUnsupported")
         XCTAssertTrue(audioEntry?.detail?.lowercased().contains("audio transcription") == true)
 
         let videoEntry = statuses.first(where: { $0.fileName == "recording.mp4" })
-        XCTAssertEqual(videoEntry?.status, .skippedUnsupported, "Unsupported file must be explicitly recorded in file_statuses (SPEC-03)")
+        XCTAssertEqual(videoEntry?.status, .skippedUnsupported, "Unsupported file must be explicitly recorded in file_statuses")
     }
 
     func testContentHashRenameAndDuplicateReuse() async throws {
@@ -804,7 +804,7 @@ final class OrmmaCoreTests: XCTestCase {
 
         let roDB = try OrmmaDatabase(path: copiedDB.path, readOnly: true, lowMemoryMode: true)
         let roStats = try await roDB.fetchStats()
-        XCTAssertEqual(roStats.documentCount, 1, "Read-only open must succeed on WAL-less copied DB in read-only directory (SEC-11)")
+        XCTAssertEqual(roStats.documentCount, 1, "Read-only open must succeed on WAL-less copied DB in read-only directory")
 
         // Non-SQLite file must fail immediately on open
         let bogusFile = tempDir.appendingPathComponent("not-a-db.sqlite")
@@ -844,7 +844,7 @@ final class OrmmaCoreTests: XCTestCase {
             question: "What is the motor warranty on the Miele washing machine?",
             citations: [cite]
         )
-        XCTAssertNil(rejected, "Cross-item attribution within a single passage must be rejected (ANS-11)")
+        XCTAssertNil(rejected, "Cross-item attribution within a single passage must be rejected")
 
         // Valid structured JSON with matching quote and entities must pass
         let validJSON = """
@@ -2405,6 +2405,42 @@ final class OrmmaCoreTests: XCTestCase {
         }
     }
 
+    /// The manifest is data: a malformed table is rejected, and the digest is computed from the sorted table.
+    func testModelManifestParsingAndDigest() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-manifest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let hexA = String(repeating: "a", count: 64)
+        let hexB = String(repeating: "b", count: 64)
+        func write(_ json: String) throws {
+            try json.write(to: tmp.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        }
+        XCTAssertNil(BundledModelIntegrity.load(from: tmp), "no manifest file")
+        try write(#"{"files": {}}"#)
+        XCTAssertNil(BundledModelIntegrity.load(from: tmp), "empty table")
+        try write(#"{"files": {"../evil": "\#(hexA)"}}"#)
+        XCTAssertNil(BundledModelIntegrity.load(from: tmp), "path escapes the models directory")
+        try write(#"{"files": {"x.bin": "not-a-digest"}}"#)
+        XCTAssertNil(BundledModelIntegrity.load(from: tmp), "bad digest")
+        try write(#"{"files": {"b.bin": "\#(hexB)", "a.bin": "\#(hexA)"}}"#)
+        let manifest = try XCTUnwrap(BundledModelIntegrity.load(from: tmp))
+        XCTAssertEqual(manifest.expectedFileSHA256.count, 2)
+        let expected = SHA256.hash(data: Data("a.bin:\(hexA)\nb.bin:\(hexB)".utf8))
+            .map { String(format: "%02x", $0) }.joined().prefix(16)
+        XCTAssertEqual(manifest.bundleDigestShort, String(expected))
+    }
+
+    /// The `bundle_digest` that the export script writes into manifest.json matches the digest the app computes.
+    func testShippedManifestDigestMatchesFileTable() throws {
+        guard let dir = CoreMLModelLocator.modelsDirectory() else {
+            throw XCTSkip("Bundled Models directory not present in test environment")
+        }
+        let manifest = try XCTUnwrap(BundledModelIntegrity.load(from: dir))
+        let data = try Data(contentsOf: dir.appendingPathComponent("manifest.json"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["bundle_digest"] as? String, manifest.bundleDigestShort)
+    }
+
     /// MCP `ask_library` never throws away retrieved evidence on a refusal — returns `found: false`, `status: "passages"`, `answer: null`, `passages: [...]`.
     func testMCPAskLibraryReturnsUnverifiedPassagesOnRefusal() async throws {
         let workDir = FileManager.default.temporaryDirectory
@@ -2434,7 +2470,7 @@ final class OrmmaCoreTests: XCTestCase {
         XCTAssertEqual(payload?["status"] as? String, "passages")
         XCTAssertTrue(payload?["answer"] is NSNull, "Unverified refusal must return answer=null")
         let passages = payload?["passages"] as? [[String: Any]] ?? []
-        XCTAssertFalse(passages.isEmpty, "P2: Refusal must return top retrieved unverified passages instead of throwing them away")
+        XCTAssertFalse(passages.isEmpty, "Refusal must return top retrieved unverified passages instead of throwing them away")
         XCTAssertEqual(passages.first?["verified"] as? Bool, false)
     }
 
@@ -2449,6 +2485,12 @@ final class OrmmaCoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
         let copy = tmp.appendingPathComponent("spm_vocab.bin")
         try FileManager.default.copyItem(at: dir.appendingPathComponent("spm_vocab.bin"), to: copy)
+        // Without a manifest next to the files, nothing can be verified.
+        XCTAssertFalse(CoreMLModelLocator.verifyIntegrity(prefixes: ["spm_vocab.bin"], in: tmp))
+        try FileManager.default.copyItem(
+            at: dir.appendingPathComponent(BundledModelIntegrity.manifestFilename),
+            to: tmp.appendingPathComponent(BundledModelIntegrity.manifestFilename)
+        )
         XCTAssertTrue(CoreMLModelLocator.verifyIntegrity(prefixes: ["spm_vocab.bin"], in: tmp))
         var data = try Data(contentsOf: copy)
         data[data.count / 2] ^= 0xFF

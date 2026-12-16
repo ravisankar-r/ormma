@@ -669,7 +669,7 @@ struct AnswerCanvasView: View {
                         .font(OrmmaTheme.metaLabelFont)
                         .foregroundStyle(OrmmaTheme.inkSecondary)
                         .lineLimit(2)
-                    Text("Model manifest digest: \(BundledModelIntegrity.bundleDigestShort)")
+                    Text("Model manifest digest: \(BundledModelIntegrity.currentDigestShort)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(OrmmaTheme.inkTertiary)
                 }

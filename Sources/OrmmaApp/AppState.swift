@@ -73,6 +73,8 @@ final class OrmmaAppState {
         (databasePathDisplay as NSString).abbreviatingWithTildeInPath
     }
     var databaseFatalError: String?
+    /// Held for as long as the app runs so the `ormma` command-line tool refuses to write to the same index.
+    @ObservationIgnored private var indexWriteLock: IndexWriteLock?
     var historyRetention: HistoryRetention = .forever
 
     // Window layout state (shared with View menu so menu items always match live state)
@@ -169,7 +171,16 @@ final class OrmmaAppState {
         let client = LocalLLMClient(apiKey: { LocalModelKeychain.load() })
         self.llmClient = client
 
+        var busyHolder: String?
+        switch IndexWriteLock.acquire(databasePath: defaultPath, owner: .app) {
+        case .acquired(let lock): self.indexWriteLock = lock
+        case .busy(let holder): busyHolder = holder
+        case .unavailable: break // No lock file. Open the index anyway: SQLite still serialises writes.
+        }
         do {
+            if let busyHolder {
+                throw OrmmaError.databaseOpenFailed("The index is in use by \(busyHolder)")
+            }
             let db = try OrmmaDatabase()
             self.database = db
             self.databaseFatalError = nil
@@ -179,7 +190,9 @@ final class OrmmaAppState {
             self.database = nil
             self.indexer = nil
             self.answerEngine = nil
-            self.databaseFatalError = "Ormma could not open its local index file at \((defaultPath as NSString).abbreviatingWithTildeInPath): \(error.localizedDescription). Check disk space or folder permissions and reopen Ormma."
+            self.databaseFatalError = busyHolder.map {
+                "The Ormma index is in use by \($0). Wait for it to finish, then reopen Ormma."
+            } ?? "Ormma could not open its local index file at \((defaultPath as NSString).abbreviatingWithTildeInPath): \(error.localizedDescription). Check disk space or folder permissions and reopen Ormma."
         }
 
         let defaults = UserDefaults.standard

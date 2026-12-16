@@ -21,7 +21,7 @@ __pycache__/
 .venv/
 
 # Large Regenerated Neural Model Binaries (exceed GitHub 100 MB limit;
-# reproduce via `scripts/export-coreml-models.py` — `Models/manifest.json` stays tracked)
+# get them with `scripts/fetch-models.sh` or `scripts/export-models.sh` — `Models/manifest.json` stays tracked)
 Models/*.mlmodelc/
 Models/*.emb4
 Models/spm_vocab.tsv

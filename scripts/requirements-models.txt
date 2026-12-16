@@ -1,0 +1,12 @@
+# Pinned packages for scripts/export-models.sh (used only to convert the models; the app does not need Python).
+#
+# UNTESTED: none of these packages are installed on the machine where this file was written, so the exact
+# versions below were chosen from the coremltools release notes and have not been run end to end.
+# If the export fails on a version, try the nearest release and report it.
+# numpy stays below 2 because coremltools 8 is built against numpy 1.x.
+numpy==1.26.4
+torch==2.5.0
+transformers==4.46.3
+coremltools==8.2
+sentencepiece==0.2.0
+protobuf==5.28.3

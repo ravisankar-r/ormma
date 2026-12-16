@@ -10,7 +10,9 @@ let package = Package(
         .library(name: "OrmmaReadCore", targets: ["OrmmaReadCore"]),
         .library(name: "OrmmaCore", targets: ["OrmmaCore"]),
         .library(name: "OrmmaLLM", targets: ["OrmmaLLM"]),
-        .executable(name: "Ormma", targets: ["OrmmaApp"]),
+        // The app product is not called "Ormma": on a case-insensitive disk it would collide with the `ormma` tool.
+        .executable(name: "OrmmaApp", targets: ["OrmmaApp"]),
+        .executable(name: "ormma", targets: ["OrmmaCLI"]),
         .executable(name: "ormma-mcp", targets: ["OrmmaMCP"]),
         .executable(name: "OrmmaParser", targets: ["OrmmaParser"]),
         .executable(name: "ormma-eval", targets: ["OrmmaEval"]),
@@ -64,6 +66,11 @@ let package = Package(
                 .linkedFramework("PDFKit"),
                 .linkedFramework("QuickLookUI")
             ]
+        ),
+        // Command-line tool: index folders, search, ask, print MCP client config. Same index as the app.
+        .executableTarget(
+            name: "OrmmaCLI",
+            dependencies: ["OrmmaCore", "OrmmaLLM"]
         ),
         // Slim MCP stdio server: depends ONLY on OrmmaReadCore (no AppKit/PDFKit/Vision/CFNetwork!).
         .executableTarget(

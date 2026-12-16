@@ -70,10 +70,12 @@ public enum CoreMLModelLocator {
         return nil
     }
 
-    /// Verifies compiled-in SHA-256 digests for all manifest files matching `prefixes` in `dir`.
+    /// Verifies SHA-256 digests from `<dir>/manifest.json` for all files matching `prefixes` in `dir`.
+    /// A missing or unreadable manifest fails verification.
     /// Uses streaming chunk reads so multi-tens-of-MB files don't spike RAM.
     public static func verifyIntegrity(prefixes: [String], in dir: URL) -> Bool {
-        let expected = BundledModelIntegrity.expectedFileSHA256
+        guard let manifest = BundledModelIntegrity.load(from: dir) else { return false }
+        let expected = manifest.expectedFileSHA256
         let matching = expected.filter { key, _ in
             prefixes.contains { key == $0 || key.hasPrefix($0 + "/") }
         }
@@ -89,17 +91,17 @@ public enum CoreMLModelLocator {
 
     /// Verifies the full bundled model manifest on disk (used in Settings Privacy Proof and tests).
     public static func verifyAllBundledModels() -> (verified: Bool, fileCount: Int, digestShort: String) {
-        guard let dir = modelsDirectory() else {
-            return (false, 0, BundledModelIntegrity.bundleDigestShort)
+        guard let dir = modelsDirectory(), let manifest = BundledModelIntegrity.load(from: dir) else {
+            return (false, 0, BundledModelIntegrity.missingDigest)
         }
-        let expected = BundledModelIntegrity.expectedFileSHA256
+        let expected = manifest.expectedFileSHA256
         for (relPath, expectedHex) in expected {
             let fileURL = dir.appendingPathComponent(relPath)
             guard let actualHex = sha256Hex(of: fileURL), actualHex == expectedHex else {
-                return (false, expected.count, BundledModelIntegrity.bundleDigestShort)
+                return (false, expected.count, manifest.bundleDigestShort)
             }
         }
-        return (true, expected.count, BundledModelIntegrity.bundleDigestShort)
+        return (true, expected.count, manifest.bundleDigestShort)
     }
 
     private static func sha256Hex(of url: URL) -> String? {
@@ -307,7 +309,7 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
 
     public var modelId: String {
         isMultilingual
-            ? "ormma.coreml.multilingual-e5-small.\(BundledModelIntegrity.bundleDigestShort)"
+            ? "ormma.coreml.multilingual-e5-small.\(BundledModelIntegrity.currentDigestShort)"
             : "ormma.coreml.bge-small-en-v1.5.int8"
     }
 
@@ -967,7 +969,7 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
 
     public var modelId: String {
         let family = isMultilingual ? "xlmr-squad2" : "minilm-squad2"
-        return "ormma.coreml.\(family).\(BundledModelIntegrity.bundleDigestShort)"
+        return "ormma.coreml.\(family).\(BundledModelIntegrity.currentDigestShort)"
     }
 
     private func ensureLoadedLocked() {

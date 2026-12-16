@@ -11,6 +11,8 @@ XPC_DIR="$CONTENTS_DIR/XPCServices/OrmmaParser.xpc"
 XPC_CONTENTS="$XPC_DIR/Contents"
 XPC_MACOS="$XPC_CONTENTS/MacOS"
 ENTITLEMENTS_DIR="$ROOT_DIR/scripts/entitlements"
+# shellcheck source=lib/verify-models.sh
+source "$ROOT_DIR/scripts/lib/verify-models.sh"
 
 VERSION="${ORMMA_VERSION:-1.0.0}"
 BUILD_NUMBER="${ORMMA_BUILD_NUMBER:-3}"
@@ -37,18 +39,28 @@ fi
 
 cd "$ROOT_DIR"
 
+# The app needs the models and their manifest. Check them before spending minutes on a build.
+if [[ ! -d "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" || ! -d "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" ]]; then
+    echo "ERROR: Models/ is missing. Run scripts/fetch-models.sh (or scripts/export-models.sh) first." >&2
+    exit 1
+fi
+echo "==> Verifying Models/ against Models/manifest.json..."
+verify_models_dir "$ROOT_DIR/Models" || { echo "ERROR: model files do not match the manifest. Refusing to bundle them." >&2; exit 1; }
+
 if [[ "$UNIVERSAL" == true ]]; then
-    echo "==> Building universal (arm64 + x86_64) Ormma, ormma-mcp, and OrmmaParser (release)..."
+    echo "==> Building universal (arm64 + x86_64) Ormma, ormma, ormma-mcp, and OrmmaParser (release)..."
     for ARCH in arm64 x86_64; do
-        swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch "$ARCH" --product Ormma
+        swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch "$ARCH" --product OrmmaApp
+        swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch "$ARCH" --product ormma
         swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch "$ARCH" --product ormma-mcp
         swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch "$ARCH" --product OrmmaParser
     done
     ARM_BIN_DIR="$(swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch arm64 --show-bin-path)"
     X86_BIN_DIR="$(swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --arch x86_64 --show-bin-path)"
 else
-    echo "==> Building host-arch Ormma, ormma-mcp, and OrmmaParser (release)..."
-    swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --product Ormma
+    echo "==> Building host-arch Ormma, ormma, ormma-mcp, and OrmmaParser (release)..."
+    swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --product OrmmaApp
+    swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --product ormma
     swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --product ormma-mcp
     swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --product OrmmaParser
     BIN_DIR="$(swift build "${SWIFT_EXTRA_FLAGS[@]}" -c release --show-bin-path)"
@@ -59,15 +71,17 @@ rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$XPC_MACOS"
 
 if [[ "$UNIVERSAL" == true ]]; then
-    lipo -create "$ARM_BIN_DIR/Ormma" "$X86_BIN_DIR/Ormma" -output "$MACOS_DIR/Ormma"
+    lipo -create "$ARM_BIN_DIR/OrmmaApp" "$X86_BIN_DIR/OrmmaApp" -output "$MACOS_DIR/Ormma"
+    lipo -create "$ARM_BIN_DIR/ormma" "$X86_BIN_DIR/ormma" -output "$MACOS_DIR/ormma"
     lipo -create "$ARM_BIN_DIR/ormma-mcp" "$X86_BIN_DIR/ormma-mcp" -output "$MACOS_DIR/ormma-mcp"
     lipo -create "$ARM_BIN_DIR/OrmmaParser" "$X86_BIN_DIR/OrmmaParser" -output "$XPC_MACOS/OrmmaParser"
 else
-    cp "$BIN_DIR/Ormma" "$MACOS_DIR/Ormma"
+    cp "$BIN_DIR/OrmmaApp" "$MACOS_DIR/Ormma"
+    cp "$BIN_DIR/ormma" "$MACOS_DIR/ormma"
     cp "$BIN_DIR/ormma-mcp" "$MACOS_DIR/ormma-mcp"
     cp "$BIN_DIR/OrmmaParser" "$XPC_MACOS/OrmmaParser"
 fi
-chmod +x "$MACOS_DIR/Ormma" "$MACOS_DIR/ormma-mcp" "$XPC_MACOS/OrmmaParser"
+chmod +x "$MACOS_DIR/Ormma" "$MACOS_DIR/ormma" "$MACOS_DIR/ormma-mcp" "$XPC_MACOS/OrmmaParser"
 
 echo "==> Generating Ormma.icns..."
 if [[ -f "$DIST_DIR/Ormma.icns" && "${ORMMA_REUSE_ICNS:-0}" == "1" ]]; then
@@ -82,18 +96,18 @@ else
     rm -rf "$ICONSET_DIR"
 fi
 
-if [[ -d "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" && -d "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" ]]; then
-    echo "==> Bundling compact int8 CoreML neural models into Resources/Models/..."
-    rm -rf "$RESOURCES_DIR/Models"
-    mkdir -p "$RESOURCES_DIR/Models"
-    ditto "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" "$RESOURCES_DIR/Models/OrmmaBiEncoder.mlmodelc"
-    ditto "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" "$RESOURCES_DIR/Models/OrmmaQAReader.mlmodelc"
-    [[ -f "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" "$RESOURCES_DIR/Models/OrmmaBiEncoder.emb4"
-    [[ -f "$ROOT_DIR/Models/OrmmaQAReader.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaQAReader.emb4" "$RESOURCES_DIR/Models/OrmmaQAReader.emb4"
-    [[ -f "$ROOT_DIR/Models/spm_vocab.bin" ]] && cp "$ROOT_DIR/Models/spm_vocab.bin" "$RESOURCES_DIR/Models/spm_vocab.bin"
-    [[ -f "$ROOT_DIR/Models/qa_vocab.txt" ]] && cp "$ROOT_DIR/Models/qa_vocab.txt" "$RESOURCES_DIR/Models/qa_vocab.txt"
-    [[ -f "$ROOT_DIR/Models/manifest.json" ]] && cp "$ROOT_DIR/Models/manifest.json" "$RESOURCES_DIR/Models/manifest.json"
-fi
+echo "==> Bundling Core ML models and manifest.json into Resources/Models/..."
+rm -rf "$RESOURCES_DIR/Models"
+mkdir -p "$RESOURCES_DIR/Models"
+ditto "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" "$RESOURCES_DIR/Models/OrmmaBiEncoder.mlmodelc"
+ditto "$ROOT_DIR/Models/OrmmaQAReader.mlmodelc" "$RESOURCES_DIR/Models/OrmmaQAReader.mlmodelc"
+[[ -f "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaBiEncoder.emb4" "$RESOURCES_DIR/Models/OrmmaBiEncoder.emb4"
+[[ -f "$ROOT_DIR/Models/OrmmaQAReader.emb4" ]] && cp "$ROOT_DIR/Models/OrmmaQAReader.emb4" "$RESOURCES_DIR/Models/OrmmaQAReader.emb4"
+[[ -f "$ROOT_DIR/Models/spm_vocab.bin" ]] && cp "$ROOT_DIR/Models/spm_vocab.bin" "$RESOURCES_DIR/Models/spm_vocab.bin"
+[[ -f "$ROOT_DIR/Models/qa_vocab.txt" ]] && cp "$ROOT_DIR/Models/qa_vocab.txt" "$RESOURCES_DIR/Models/qa_vocab.txt"
+cp "$ROOT_DIR/Models/manifest.json" "$RESOURCES_DIR/Models/manifest.json"
+echo "==> Verifying the bundled copy against the bundled manifest..."
+verify_models_dir "$RESOURCES_DIR/Models" || { echo "ERROR: bundled models do not match the bundled manifest." >&2; exit 1; }
 
 # Sandboxed XPC parser service Info.plist
 cat > "$XPC_CONTENTS/Info.plist" <<XPCPLIST
@@ -188,11 +202,13 @@ fi
 
 codesign "${SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS_DIR/OrmmaParser.entitlements" --sign "$SIGN_IDENTITY" "$XPC_DIR"
 codesign "${SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS_DIR/ormma-mcp.entitlements" --sign "$SIGN_IDENTITY" "$MACOS_DIR/ormma-mcp"
+codesign "${SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS_DIR/ormma-mcp.entitlements" --sign "$SIGN_IDENTITY" "$MACOS_DIR/ormma"
 codesign "${SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS_DIR/Ormma.entitlements" --sign "$SIGN_IDENTITY" "$APP_DIR"
 
 echo "==> Verifying code signatures and sandboxed parser linkage..."
 codesign --verify --strict --verbose=2 "$XPC_DIR"
 codesign --verify --strict --verbose=2 "$MACOS_DIR/ormma-mcp"
+codesign --verify --strict --verbose=2 "$MACOS_DIR/ormma"
 codesign --verify --strict --verbose=2 "$APP_DIR"
 if otool -L "$XPC_MACOS/OrmmaParser" | grep -q "CFNetwork"; then
     echo "ERROR: OrmmaParser.xpc unexpectedly links CFNetwork!" >&2
@@ -203,6 +219,7 @@ if otool -L "$MACOS_DIR/ormma-mcp" | grep -q "CFNetwork"; then
     exit 1
 fi
 
-echo "==> Done! Universal app bundle ready at: $APP_DIR"
+echo "==> Done! App bundle ready at: $APP_DIR"
+echo "    Command-line tool:          $MACOS_DIR/ormma"
 echo "    MCP server embedded at:     $MACOS_DIR/ormma-mcp"
 echo "    XPC parser embedded at:     $XPC_DIR"
