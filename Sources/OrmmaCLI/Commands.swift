@@ -302,10 +302,13 @@ enum Commands {
             throw CLIError("usage: ormma mcp-config claude-code|cursor|claude-desktop", code: ExitCode.usage)
         }
         let server = try findMCPServer()
-        // Only pass --db when the index is not at the default place, so the config stays short and survives a move.
+        // Only pass --db when the index is not at the standard place, so the config stays short and survives a move.
+        // ORMMA_DB_PATH is not the standard place: the MCP client will not have that variable, so spell the path out.
         let index = IndexContext(options: args.options)
-        let defaultPath = OrmmaDatabase.defaultDatabaseURL().path
-        let serverArgs = index.databasePath == defaultPath ? [] : ["--db", index.databasePath]
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let standardPath = appSupport.appendingPathComponent("Ormma/index.sqlite").path
+        let serverArgs = index.databasePath == standardPath ? [] : ["--db", index.databasePath]
 
         var hints: [String] = []
         switch args.positionals[0] {
