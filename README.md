@@ -378,6 +378,8 @@ The dev set directory holds `corpus/`, `questions.jsonl` and `MANIFEST.sha256`. 
 
 **`ormma add` says the index is in use.** The Ormma app, or another `ormma` command, owns the index. Quit the app, or wait, and run it again. Nothing was changed.
 
+**A line starting `E5RT encountered an STL exception` on stderr.** It comes from Core ML, not from Ormma. `ormma` and `ormma-mcp` send it to stderr, so `--json` output and the MCP stream stay clean. Answers were unaffected in our tests.
+
 **Intel Macs are slower.** On Intel, Core ML runs on the CPU. The first load of the models can take a very long time while Core ML compiles them (more than 15 minutes on one Intel Mac). Later loads were much faster. An answer then takes several seconds. Indexing a large folder takes a long time.
 
 ## Contributing
