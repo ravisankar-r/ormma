@@ -26,12 +26,6 @@ struct SettingsView: View {
                     Label("AI Assistants", systemImage: "point.3.connected.trianglepath.dotted")
                 }
                 .tag(SettingsTab.mcp)
-
-            licenseTab
-                .tabItem {
-                    Label("License", systemImage: "key")
-                }
-                .tag(SettingsTab.license)
         }
         .frame(width: 700, height: 540)
         .background(SettingsWindowConfigurator())
@@ -71,9 +65,6 @@ struct SettingsView: View {
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(state.llmConfig.enabled ? "Loopback only (127.0.0.1)" : "Offline (no background requests)")
                             .foregroundStyle(OrmmaTheme.inkSecondary)
-                        Text("Manual \"Check for Updates\" sends IP & macOS User-Agent to ormma.app.")
-                            .font(.caption2)
-                            .foregroundStyle(OrmmaTheme.inkTertiary)
                     }
                 }
                 LabeledContent("Index encryption") {
@@ -187,11 +178,22 @@ struct SettingsView: View {
 
     // MARK: - Local Model
 
+    /// Reader name from the bundled `manifest.json` (`qa_reader.source`), so the label follows the shipped model.
+    private static var readerModelName: String {
+        guard let dir = CoreMLModelLocator.modelsDirectory(),
+              let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reader = json["qa_reader"] as? [String: Any],
+              let source = reader["source"] as? String, !source.isEmpty
+        else { return "built-in reader" }
+        return source
+    }
+
     private var localModelTab: some View {
         Form {
             Section("On-Device Answering Engines") {
                 LabeledContent("Built-in Extractive QA") {
-                    Text("Active (MiniLM SQuAD 2.0 Int8 · 100% offline)")
+                    Text("Active (\(Self.readerModelName) · 100% offline)")
                         .font(.caption)
                         .foregroundStyle(OrmmaTheme.trustGreen)
                 }
@@ -503,100 +505,6 @@ struct SettingsView: View {
         default:
             return "Run this command in Terminal to register Ormma with Claude Code:"
         }
-    }
-
-    // MARK: - Offline Ed25519 License
-
-    private var licenseTab: some View {
-        Form {
-            Section("License Status") {
-                switch state.licenseState {
-                case .licensed(let payload, let fingerprint):
-                    LabeledContent("Licensed to") {
-                        Text(payload.displayNameOrFallback)
-                            .fontWeight(.medium)
-                    }
-                    if !payload.displayIdentifier.isEmpty {
-                        LabeledContent(payload.buyerId.isEmpty ? "Email" : "License ID") {
-                            Text(payload.displayIdentifier)
-                                .font(OrmmaTheme.metaLabelFont)
-                                .foregroundStyle(OrmmaTheme.inkSecondary)
-                        }
-                    }
-                    LabeledContent("Edition") {
-                        Text("\(payload.edition) · Offline Perpetual (\(fingerprint))")
-                            .font(OrmmaTheme.metaLabelFont)
-                            .foregroundStyle(OrmmaTheme.trustGreen)
-                    }
-                    HStack(spacing: 10) {
-                        Button("Restore License…") {
-                            state.chooseLicenseFile()
-                        }
-                        .controlSize(.small)
-
-                        Spacer()
-
-                        Button("Remove License", role: .destructive) {
-                            state.clearLicense()
-                        }
-                        .controlSize(.small)
-                    }
-
-                case .trial(let limit):
-                    LabeledContent("Mode") {
-                        Text("Offline Trial (\(min(state.stats.documentCount, limit)) of \(limit) files)")
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(OrmmaTheme.inkSecondary)
-                    }
-
-                    if state.trialLimitSkippedCount > 0 {
-                        Label(
-                            "\(state.trialLimitSkippedCount) \(state.trialLimitSkippedCount == 1 ? "file was" : "files were") skipped because of the \(limit)-file trial limit. Activate a license and re-index to include them.",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(OrmmaTheme.accent)
-                    }
-
-                    Text("Ormma works offline with no account or subscription. Activate a signed license key (or drop a .ormmalicense file onto the window) for unlimited files.")
-                        .font(.caption)
-                        .foregroundStyle(OrmmaTheme.inkSecondary)
-
-                    LabeledContent("License key") {
-                        TextField("", text: $state.licenseKeyInput, prompt: Text("Paste signed license key"))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                            .font(OrmmaTheme.monoCodeFont)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button("Activate Offline") {
-                            state.activateLicense()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(OrmmaTheme.accent)
-                        .disabled(state.licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                        Button("Open .ormmalicense…") {
-                            state.chooseLicenseFile()
-                        }
-
-                        Spacer()
-
-                        Button("Purchase License…") {
-                            NSWorkspace.shared.open(LicenseManager.purchaseURL)
-                        }
-                    }
-
-                    if let msg = state.licenseMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundStyle(state.licenseMessageIsError ? OrmmaTheme.errorInk : OrmmaTheme.trustGreen)
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
     }
 }
 

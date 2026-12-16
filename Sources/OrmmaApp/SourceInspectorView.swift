@@ -455,7 +455,7 @@ private struct TextPassageInspectorView: View {
     }
 }
 
-// MARK: - P2-15: Rich Spreadsheet Table Inspector
+// MARK: - Rich Spreadsheet Table Inspector
 
 private struct ParsedSpreadsheetRow: Identifiable {
     let id: String
@@ -616,7 +616,7 @@ private struct SpreadsheetPassageInspectorView: View {
     }
 }
 
-// MARK: - P2-15: Rich Email Inspector
+// MARK: - Rich Email Inspector
 
 private struct EmailPassageInspectorView: View {
     let citation: Citation
@@ -695,7 +695,7 @@ private struct EmailPassageInspectorView: View {
     }
 }
 
-// MARK: - P2-15: Rich Markdown Inspector
+// MARK: - Rich Markdown Inspector
 
 private struct MarkdownPassageInspectorView: View {
     let citation: Citation

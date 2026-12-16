@@ -83,14 +83,14 @@ public enum DocumentParser {
     public static let chunkerVersion = "7"
     public static let maxExtractedCharacters = 1_500_000
     public static let maxPassagesPerFile = 1_200
-    /// Hard per-file parse wall-clock budget (leaves ample headroom inside SPEC-07's 30 s total per-file ceiling).
+    /// Hard per-file parse wall-clock budget (leaves ample headroom inside the 30 s total per-file ceiling).
     public static let maxParseDurationSeconds: TimeInterval = 18.0
     public static let maxArchiveUncompressedBytes: UInt64 = 25 * 1024 * 1024
     private static let maxChunkWords = 180
     private static let overlapWords = 30
 
     /// Sandboxed XPC helper entry point: parses ONLY from an already-opened read-only `FileHandle`
-    /// completely in memory — ZERO plaintext temporary files ever written to disk (S2, SEC-04).
+    /// completely in memory — ZERO plaintext temporary files ever written to disk.
     public static func parseFileHandleInSandbox(
         handle: FileHandle,
         fileName: String,
@@ -171,7 +171,7 @@ public enum DocumentParser {
             return .skipped(status: .skippedUnsupported, reason: "Unsupported file format (.\(ext))")
         }
 
-        // Route untrusted formats (PDF, HTML, webarchive, docx, rtf, rtfd, eml) through sandboxed OrmmaParser.xpc when bundled (SEC-04, P0-1).
+        // Route untrusted formats (PDF, HTML, webarchive, docx, rtf, rtfd, eml) through sandboxed OrmmaParser.xpc when bundled.
         // Fail closed: NEVER fall back to unsandboxed in-process parsing if XPC crashes or fails.
         if useXPC && hasBundledParserXPC {
             return await parseViaSandboxedXPC(url: url, ext: ext, embedder: embedder, computeEmbeddings: computeEmbeddings)
@@ -194,7 +194,7 @@ public enum DocumentParser {
             rawData = data
         }
 
-        // Enforce hard per-file wall-clock watchdog even when running in-process outside Ormma.app XPC (SPEC-07).
+        // Enforce hard per-file wall-clock watchdog even when running in-process outside Ormma.app XPC.
         let inProcessTimeout = maxParseDurationSeconds + 4.0
         return await withCheckedContinuation { continuation in
             final class OnceResume: @unchecked Sendable {
@@ -731,7 +731,7 @@ public enum DocumentParser {
     }
 
     /// Extracts visible text from a PDF page, filtering out invisible text drawn with microscopic font sizes (< 2.5 pt),
-    /// near-white / zero-alpha foreground colors, or PDF text rendering mode 3 (`3 Tr`) (SEC-06).
+    /// near-white / zero-alpha foreground colors, or PDF text rendering mode 3 (`3 Tr`).
     private static func extractVisiblePDFPageText(_ page: PDFPage) -> String {
         let hasRenderMode3 = pageUsesInvisibleRenderMode3(page)
         var cachedPageBitmap: PDFPageBitmapSample?
@@ -788,7 +788,7 @@ public enum DocumentParser {
             return (visibleParts.joined(), hadFilteredInvisible)
         }
 
-        // P2-13: Layout-aware PDF table reconstruction (invoices, statements, schedules) using exact PDF character bounds.
+        // Layout-aware PDF table reconstruction (invoices, statements, schedules) using exact PDF character bounds.
         if let tableFormatted = reconstructTabularPDFPageIfPresent(
             page: page,
             filterAttributed: filterAttributedString
@@ -890,10 +890,10 @@ public enum DocumentParser {
         let text: String
     }
 
-    /// P2-13: Detects repeating multi-column aligned table blocks on a `PDFPage` using exact word-selection
+    /// Detects repeating multi-column aligned table blocks on a `PDFPage` using exact word-selection
     /// geometry (`page.selection(for: wordRange)?.bounds(for: page)`), grouping words by visual Y-baseline
     /// and splitting columns on horizontal X-gaps (`>= 14 pt`), emitting `Columns: ...` / `Row N — Col1: Val1 | Col2: Val2`
-    /// while leaving surrounding non-tabular prose untouched and preserving SEC-06 invisible-text filtering.
+    /// while leaving surrounding non-tabular prose untouched and preserving invisible-text filtering.
     private static func reconstructTabularPDFPageIfPresent(
         page: PDFPage,
         filterAttributed: (NSAttributedString, PDFSelection?) -> (text: String, hadFilteredInvisible: Bool)
@@ -902,7 +902,7 @@ public enum DocumentParser {
             return nil
         }
 
-        // Apply SEC-06 invisible-text filter once on the page so invisible words never enter reconstructed tables.
+        // Apply the invisible-text filter once on the page so invisible words never enter reconstructed tables.
         let visiblePageText: String
         if let attr = page.attributedString, attr.length > 0 {
             visiblePageText = filterAttributed(attr, nil).text
@@ -1405,7 +1405,7 @@ public enum DocumentParser {
                     return
                 }
 
-                // Hard 30-second per-file watchdog (SPEC-07 / S-3 / P2-18):
+                // Hard 30-second per-file watchdog:
                 // Immediately invalidates a wedged XPC connection on timeout so launchd respawns a fresh worker,
                 // and cancels cleanly as soon as parsing finishes.
                 let watchdog = DispatchWorkItem { [weak connection] in
@@ -2043,7 +2043,7 @@ public enum DocumentParser {
     }
 
     /// Inspects ZIP central directory in O(entries) with zero decompression
-    /// to reject decompression bombs, encrypted ZIPs, and malformed ZIPs before handing a `.docx` to AppKit's importer (S-3, P2-5, P1-11).
+    /// to reject decompression bombs, encrypted ZIPs, and malformed ZIPs before handing a `.docx` to AppKit's importer.
     public static func inspectZipArchiveForBomb(data: Data) -> String? {
         if isEncryptedOfficeContainer(data: data) {
             return "Password-protected Office document"
@@ -2369,7 +2369,7 @@ public enum DocumentParser {
     /// Stack-based HTML text extractor that strips `<script>`, `<style>`, `<head>`, `<nav>`, `<footer>`,
     /// HTML comments, stylesheet-hidden classes/IDs, CSS-hidden inline styles (`display:none`,
     /// `visibility:hidden`, `opacity:0`, `font-size:0`, transparent/white color, clip/clip-path, offscreen
-    /// positioning, `height:0; overflow:hidden`), and the HTML `hidden` attribute (SEC-06, P0-5).
+    /// positioning, `height:0; overflow:hidden`), and the HTML `hidden` attribute.
     /// Deliberately preserves `aria-hidden="true"` elements (visible on screen) and `<header>` inside `<article>`/`<main>`.
     public static func stripHTML(_ html: String) -> String {
         // 1. Remove HTML comments first so commented-out <style> blocks or tags are ignored
@@ -2430,7 +2430,7 @@ public enum DocumentParser {
                 guard !tagName.isEmpty else { continue }
 
                 // For raw-text elements (<script>, <style>), jump straight to the matching closing tag so
-                // strings like `var x = "</div>"` inside JS can never prematurely pop `skipStack` (P0-5).
+                // strings like `var x = "</div>"` inside JS can never prematurely pop `skipStack`.
                 if !isClosing && !isSelfClosing && rawTextTags.contains(tagName) {
                     if let closeRange = noComments.range(
                         of: "</\(tagName)",
@@ -2536,7 +2536,7 @@ public enum DocumentParser {
     }
 
     /// Strips conditional `@media ... { ... }` and `@supports ... { ... }` blocks with brace-depth tracking
-    /// so `@media print { .article-body { display: none } }` never hides visible screen content (P0-5).
+    /// so `@media print { .article-body { display: none } }` never hides visible screen content.
     private static func stripConditionalCSSAtRules(_ css: String) -> String {
         var out = ""
         out.reserveCapacity(css.count)
@@ -2601,7 +2601,7 @@ public enum DocumentParser {
                 let s = selector.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !s.isEmpty else { continue }
                 // ONLY accept standalone simple selectors: `.cls`, `#id`, `tag.cls`, or `tag#id`.
-                // Reject descendant (`.post-body .ad`), compound (`.card.collapsed`), pseudo (`:hover`), or attribute selectors (P0-5).
+                // Reject descendant (`.post-body .ad`), compound (`.card.collapsed`), pseudo (`:hover`), or attribute selectors.
                 if s.contains(" ") || s.contains("\t") || s.contains("\n") || s.contains(">") || s.contains("+") || s.contains("~") || s.contains(":") || s.contains("[") {
                     continue
                 }
@@ -3008,9 +3008,9 @@ public enum DocumentParser {
         )
     }
 
-    /// Extracts main-content HTML sections split cleanly on `<h1>`–`<h4>` headings while running full `SEC-06` hidden-text stripping.
+    /// Extracts main-content HTML sections split cleanly on `<h1>`–`<h4>` headings while running full hidden-text stripping.
     private static func extractHTMLSections(_ html: String, fallbackTitle: String) -> [(heading: String?, text: String)] {
-        // Preserve document-level <style> blocks when narrowing to <article>/<main> so SEC-06 stylesheet-hidden rules stay 100% active!
+        // Preserve document-level <style> blocks when narrowing to <article>/<main> so stylesheet-hidden rules stay 100% active!
         var styleBlocksPrefix = ""
         if let styleRegex = try? NSRegularExpression(pattern: #"<style\b[^>]*>.*?</style>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
             let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)

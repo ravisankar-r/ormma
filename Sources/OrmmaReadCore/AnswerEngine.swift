@@ -302,7 +302,7 @@ public enum QuestionAnalyzer {
         )
     }
 
-    /// P2-12: General syntactic decomposition for dual-clause & comparative questions
+    /// General syntactic decomposition for dual-clause & comparative questions
     /// (e.g., "What are the X and the Y for Z?", "What is A and what is B?", "Compare X and Y ...").
     /// Uses pure English grammatical structure — zero domain word lists.
     public static func decomposeDualQuery(_ question: String) -> [String]? {
@@ -409,7 +409,7 @@ public enum QuestionAnalyzer {
             }
         }
 
-        // Pattern 4 (P5): Change / delta / difference between two periods or entities
+        // Pattern 4: Change / delta / difference between two periods or entities
         // e.g. "By how much did <X> increase between <A> and <B>?", "What is the change in <X> from <A> to <B>?"
         let deltaPatterns = [
             #"^(?:by\s+how\s+much\s+(?:did|has|does|was)|how\s+much\s+(?:did|has|does))\s+(.+?)\s+(?:increase|decrease|change|rise|drop|grow|fall|go\s+up|go\s+down)\s+(?:between|from)\s+(.+?)\s+(?:and|to)\s+(.+)$"#,
@@ -672,7 +672,7 @@ public struct AnswerEngine: Sendable {
         )
         AnswerTrace.stop("search_total", since: traceSearchStart)
 
-        // Withhold any passage containing prompt-injection directives as a whole (SEC-05/06).
+        // Withhold any passage containing prompt-injection directives as a whole.
         // Never trim an injection while keeping surrounding attacker-planted text.
         let hits: [SearchHit] = rawHits.filter { !PromptInjectionGuard.containsPromptInjection($0.chunk.text) }
         if AnswerTrace.isActive {
@@ -682,7 +682,7 @@ public struct AnswerEngine: Sendable {
             }
         }
 
-        // P1-8: Emit instant preliminary source matches (<100 ms) so the UI renders immediate feedback while reranking.
+        // Emit instant preliminary source matches (<100 ms) so the UI renders immediate feedback while reranking.
         if let onPreliminaryHits, !hits.isEmpty {
             var seenDocs = Set<Int64>()
             var prelim: [PreliminarySourceHit] = []
@@ -703,7 +703,7 @@ public struct AnswerEngine: Sendable {
 
         let analyzed = QuestionAnalyzer.analyze(cleanedQuestion)
 
-        // P1(a/b): Generator-first path — when Apple Foundation Models (macOS 26 Apple Silicon) or
+        // Generator-first path — when Apple Foundation Models (macOS 26 Apple Silicon) or
         // a verified loopback Ollama model (>=3B) is enabled, pass top retrieved passages DIRECTLY
         // to the generator BEFORE any extractive veto stack, then mechanically verify every claim
         // (verbatim quote substring + localized fact support + post-claim item scope check).
@@ -860,7 +860,7 @@ public struct AnswerEngine: Sendable {
         )
         AnswerTrace.stop("read_and_gates", since: traceReadStart)
 
-        // P5 + 1b: General multi-part, comparative, sum & delta decomposition.
+        // General multi-part, comparative, sum & delta decomposition.
         // Evaluates EVERY sub-part independently:
         // - If ALL parts verify -> merge citations and run grounded arithmetic when asked.
         // - If ONLY SOME parts verify -> answer the verified part(s) honestly and explicitly report what was not found.
@@ -942,7 +942,7 @@ public struct AnswerEngine: Sendable {
             }
         }
 
-        // P7: Recency / conflict ordering — when two grounded candidates from different documents
+        // Recency / conflict ordering — when two grounded candidates from different documents
         // carry distinct dates and conflicting values for a single-subject question, prefer the newest first
         // and surface both dated sources clearly.
         let orderedCandidates = applyRecencyConflictOrdering(grounding.directCandidates, analyzed: analyzed)
@@ -986,7 +986,7 @@ public struct AnswerEngine: Sendable {
                 return relevantResult
             }
 
-            // P2: Always preserve up to 3 diverse retrieved hits in `weakMatches` so neither UI nor MCP
+            // Always preserve up to 3 diverse retrieved hits in `weakMatches` so neither UI nor MCP
             // ever throws away found evidence on a refusal.
             let notFoundResult = AnswerResult(
                 question: cleanedQuestion,
@@ -1038,7 +1038,7 @@ public struct AnswerEngine: Sendable {
             preferredQuoteByChunkId: preferredQuoteByChunkId
         )
 
-        // P5: Deterministic grounded arithmetic for difference/sum questions over two verified quoted figures.
+        // Deterministic grounded arithmetic for difference/sum questions over two verified quoted figures.
         if QuestionAnalyzer.isArithmeticDifferenceQuery(cleanedQuestion),
            synthesized.usedCitations.count >= 2 {
             let pair = decomposedSubQuotes ?? (synthesized.usedCitations[0].quote, synthesized.usedCitations[1].quote)
@@ -1067,7 +1067,7 @@ public struct AnswerEngine: Sendable {
             synthesized = (newText, newSegments, synthesized.usedCitations)
         }
 
-        // P7: Surface conflict date provenance clearly when two dated sources disagree.
+        // Surface conflict date provenance clearly when two dated sources disagree.
         if let conflictNote = detectedConflictNote, synthesized.usedCitations.count >= 2 {
             let noteSeg = AnswerSegment(text: conflictNote, citationIndices: [1, 2])
             let newSegments = synthesized.segments + [noteSeg]
@@ -1113,7 +1113,7 @@ public struct AnswerEngine: Sendable {
         return result
     }
 
-    // MARK: - Meaning-Based Grounding & Multi-Passage Selection (ANS-01 to ANS-04)
+    // MARK: - Meaning-Based Grounding & Multi-Passage Selection
 
     private struct EvaluatedCandidate {
         let hit: SearchHit
@@ -1165,7 +1165,7 @@ public struct AnswerEngine: Sendable {
         guard !hits.isEmpty else {
             return GroundingOutcome(directCandidates: [], relevantPassages: [])
         }
-        // P1(c) + P6: Prefer SQuAD 2.0 Extractive QA Reader (single learned answer-presence step + exact span extraction).
+        // Prefer SQuAD 2.0 Extractive QA Reader (single learned answer-presence step + exact span extraction).
         // For non-English queries, combine QA reader with Multilingual-E5 semantic grounding so there is no language cliff.
         if CoreMLExtractiveQAReader.shared.isAvailable {
             let qaOutcome = selectGroundedWithQAReader(
@@ -1206,7 +1206,7 @@ public struct AnswerEngine: Sendable {
         return GroundingOutcome(directCandidates: direct, relevantPassages: [])
     }
 
-    /// P1(c) + P3 + P9 + P10: Single answer-presence step powered by CoreML SQuAD 2.0 Extractive QA Reader.
+    /// Single answer-presence step powered by CoreML SQuAD 2.0 Extractive QA Reader.
     /// Replaces stacked absolute-CE / POS-compound / pre-CE vetoes with:
     ///   1. Learned `margin = spanScore - nullScore` across overlapping 140-word windows with consistent `[Document | Section]` headers
     ///   2. Soft expected-shape calibration (never hard-dropping before reading)
@@ -1325,7 +1325,7 @@ public struct AnswerEngine: Sendable {
 
             scoredCount += 1
 
-            // Build contextual header consistent across every sliding window (P9).
+            // Build contextual header consistent across every sliding window.
             var headerParts: [String] = []
             if !chunk.documentTitle.isEmpty { headerParts.append("Document: \(chunk.documentTitle)") }
             if let h = chunk.heading, !h.isEmpty { headerParts.append("Section: \(h)") }
@@ -1349,7 +1349,7 @@ public struct AnswerEngine: Sendable {
                 Self.traceReaderOutput(qaRes, chunkId: chunk.id, reread: false)
             }
 
-            // Post-span structural item-scope verification (P1):
+            // Post-span structural item-scope verification:
             // If this passage has multiple distinct item blocks/cards/rows and the question targets one item,
             // verify the extracted span actually came from THAT item's block — if not, re-read strictly inside `scopedText`!
             var effectiveScope = chunk.text
@@ -1576,7 +1576,7 @@ public struct AnswerEngine: Sendable {
                 }
             }
 
-            // Expand exact QA span to its enclosing verbatim sentence inside `effectiveScope` (P10).
+            // Expand exact QA span to its enclosing verbatim sentence inside `effectiveScope`.
             // Only forward `passageCharRange` when `qaRes` was read against `effectiveScope` (same coordinate space).
             let spanCharRange = (effectiveScope.count == chunk.text.count) ? chosenSpanRange : nil
             let verbatimQuote = expandSpanToVerbatimSentence(
@@ -1831,7 +1831,7 @@ public struct AnswerEngine: Sendable {
         ]
     }
 
-    /// Expands a QA reader's extracted span to its enclosing verbatim sentence/line inside `scopedText` (P10).
+    /// Expands a QA reader's extracted span to its enclosing verbatim sentence/line inside `scopedText`.
     /// Always returns an exact substring present in `chunk.text` so verbatim quote verification is 100%.
     private func expandSpanToVerbatimSentence(
         spanText: String,
@@ -1978,7 +1978,7 @@ public struct AnswerEngine: Sendable {
         return out
     }
 
-    /// P1 Post-claim item-scope verification for LLM claims: verifies that the cited quote actually
+    /// Post-claim item-scope verification for LLM claims: verifies that the cited quote actually
     /// belongs to the asked item's structural block when the passage contains multiple items.
     private func verifyQuoteWithinItemScope(
         chunk: ChunkRecord,
@@ -2007,7 +2007,7 @@ public struct AnswerEngine: Sendable {
         return !normQuote.isEmpty && normScope.contains(normQuote)
     }
 
-    // MARK: - P7 Recency & Conflict Resolution
+    // MARK: - Recency & Conflict Resolution
 
     private static func extractDocumentDate(for chunk: ChunkRecord, explicitOnly: Bool = false) -> (date: Date, label: String)? {
         let isoFormatter = DateFormatter()
@@ -2098,7 +2098,7 @@ public struct AnswerEngine: Sendable {
         return (reordered, note)
     }
 
-    // MARK: - P5 Deterministic Grounded Arithmetic
+    // MARK: - Deterministic Grounded Arithmetic
 
     private static func extractPrimaryMonetaryOrNumericValue(from text: String) -> (value: Double, unit: String)? {
         // Match currency prefix or suffix first, then % or plain number (use ICU \u00A0/\u202F escapes for NSRegularExpression!)
@@ -2394,7 +2394,7 @@ public struct AnswerEngine: Sendable {
             }
             return "\(ctxHeader)\n\(body)"
         }
-        // P1-8: Smart Early-Exit Cascade on single-subject queries:
+        // Smart Early-Exit Cascade on single-subject queries:
         // Score the top 2 candidates first; if candidate #1 is already overwhelmingly grounded (>= +4.0 logit,
         // clean entity & shape checks, strong body coverage) and clearly dominates #2, skip scoring candidates #3..#6!
         var ceScores: [CoreMLCrossEncoder.Score?]
@@ -3502,7 +3502,7 @@ public struct AnswerEngine: Sendable {
     }
 
     /// Extracts non-person proper entities (organizations, places, alphanumeric codes) so meeting-memo
-    /// attendee names do not sever prose continuation for an organization/project subject (P1-5).
+    /// attendee names do not sever prose continuation for an organization/project subject.
     private func properNonPersonEntities(in text: String) -> Set<String> {
         guard text.rangeOfCharacter(from: .uppercaseLetters) != nil || text.rangeOfCharacter(from: .decimalDigits) != nil else {
             return []
@@ -4076,7 +4076,7 @@ public struct AnswerEngine: Sendable {
         return false
     }
 
-    /// Explicit currency or monetary amount detector (P3: supports prefix & suffix currency symbols across locales,
+    /// Explicit currency or monetary amount detector (supports prefix & suffix currency symbols across locales,
     /// plus regular and narrow no-break space thousands separators such as "350 €", "1 150 €", "$1,250.50", "CHF 450").
     public static func containsMonetaryAmount(in text: String) -> Bool {
         let sep = #"[,\.\s\u00A0\u202F]"#
@@ -4140,7 +4140,7 @@ public struct AnswerEngine: Sendable {
         return String(cleaned.prefix(180))
     }
 
-    // MARK: - Clean Span Extraction & Partial-Mention Preview (B3 & Mac UX #3)
+    // MARK: - Clean Span Extraction & Partial-Mention Preview
 
     /// Returns the single best-matching cleaned sentence from `text` for a given question (used for partial-mention previews).
     public static func bestPreviewSentence(from text: String, question: String) -> String {
@@ -4251,7 +4251,7 @@ public struct AnswerEngine: Sendable {
             return String(units[0].prefix(260))
         }
 
-        // Preserve verbatim source substring so ANS-06 quote verification is 100%.
+        // Preserve verbatim source substring so quote verification is 100%.
         var quote = best.unit.trimmingCharacters(in: .whitespacesAndNewlines)
         if quote.count < 90, best.idx + 1 < units.count {
             let next = units[best.idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4285,7 +4285,7 @@ public struct AnswerEngine: Sendable {
             if totalChars >= Self.maxExtractiveAnswerCharacters { break }
 
             // When our SQuAD 2.0 QA reader already pinned the exact answering sentence verbatim,
-            // lead with that exact verified sentence (P1(c), P10).
+            // lead with that exact verified sentence.
             // Exception: for multi-subject queries hitting a single chunk (e.g. two items in one register),
             // allow multi-unit extraction unless dual decomposition already combined both sub-quotes.
             if let preferred = preferredQuoteByChunkId[citation.chunk.id],
@@ -4458,7 +4458,7 @@ public struct AnswerEngine: Sendable {
         return score
     }
 
-    // MARK: - Strict Quote-Bound Local LLM Claim Verification (ANS-11, P1-4)
+    // MARK: - Strict Quote-Bound Local LLM Claim Verification
 
     public enum LLMVerificationResult: Sendable {
         case verified(text: String, segments: [AnswerSegment], usedCitations: [Citation])
@@ -4467,7 +4467,7 @@ public struct AnswerEngine: Sendable {
     }
 
     /// Evaluates an LLM response and explicitly distinguishes intentional abstention (`{"answerable": false}`)
-    /// from malformed/unverified output so abstentions NEVER fall through to extractive mode (P1-4, P1).
+    /// from malformed/unverified output so abstentions NEVER fall through to extractive mode.
     public static func evaluateLLMAnswer(
         _ rawText: String,
         question: String,
@@ -4489,12 +4489,12 @@ public struct AnswerEngine: Sendable {
                 guard !PromptInjectionGuard.containsPromptInjection(claim.quote) else { continue }
 
                 // Verify claim strictly against ITS OWN VERBATIM QUOTE (+ doc title/author),
-                // NOT the entire 180-word chunk (prevents attributing Item B's fact to Item A in ANS-11!).
+                // NOT the entire 180-word chunk (prevents attributing Item B's fact to Item A!).
                 let scopedEvidence = "\(chunk.documentTitle) \(chunk.documentAuthor ?? "") \(claim.quote)"
                 guard claimFactsSupportedInSpan(claim: claim.text, evidenceSpan: scopedEvidence) else {
                     continue
                 }
-                // P1 Post-claim item-scope verification: verify the quote belongs to the asked item block.
+                // Post-claim item-scope verification: verify the quote belongs to the asked item block.
                 if let scopeChecker, !scopeChecker(chunk, claim.quote) {
                     continue
                 }

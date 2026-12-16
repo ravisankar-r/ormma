@@ -1,7 +1,7 @@
 import Foundation
 import OrmmaReadCore
 
-/// Strictly refuses all HTTP redirects so a loopback service cannot bounce requests to a remote host (PRIV-03).
+/// Strictly refuses all HTTP redirects so a loopback service cannot bounce requests to a remote host.
 private final class LoopbackOnlySessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(
         _ session: URLSession,
@@ -15,7 +15,7 @@ private final class LoopbackOnlySessionDelegate: NSObject, URLSessionTaskDelegat
 }
 
 /// Strictly loopback-only client for local LLM runtimes (Ollama on 127.0.0.1 / localhost / ::1).
-/// Conforms to `LocalAnswerGenerator` and verifies model locality via `/api/show` before sending passages (PRIV-05).
+/// Conforms to `LocalAnswerGenerator` and verifies model locality via `/api/show` before sending passages.
 public struct LocalLLMClient: LocalAnswerGenerator, Sendable {
     private let session: URLSession
     private let delegate: LoopbackOnlySessionDelegate
@@ -74,7 +74,7 @@ public struct LocalLLMClient: LocalAnswerGenerator, Sendable {
         }
     }
 
-    /// Queries `/api/show` before sending any user passages to confirm the model runs locally (no `remote_host`) (PRIV-05, P1-4).
+    /// Queries `/api/show` before sending any user passages to confirm the model runs locally (no `remote_host`).
     /// Fails closed if `/api/show` is unreachable, times out, or returns an unreadable response.
     public func verifyModelIsLocal(config: LocalLLMConfig) async throws {
         guard let baseURL = config.validatedLoopbackURL else {
@@ -124,7 +124,7 @@ public struct LocalLLMClient: LocalAnswerGenerator, Sendable {
             .replacingOccurrences(of: "<passage", with: "&lt;passage", options: .caseInsensitive)
     }
 
-    /// Extracts human-readable `"text"` fields from a partial JSON stream so the UI never displays raw JSON syntax (P1-4).
+    /// Extracts human-readable `"text"` fields from a partial JSON stream so the UI never displays raw JSON syntax.
     private static func extractReadablePartialFromJSON(_ accumulated: String) -> String? {
         guard let regex = try? NSRegularExpression(pattern: #""text"\s*:\s*"((?:[^"\\]|\\.)*)"#) else { return nil }
         let range = NSRange(accumulated.startIndex..<accumulated.endIndex, in: accumulated)

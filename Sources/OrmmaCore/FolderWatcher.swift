@@ -1,7 +1,7 @@
 import CoreServices
 import Foundation
 
-/// Persisted-event-ID macOS FSEvents watcher (PERF-06, A7, P2-2).
+/// Persisted-event-ID macOS FSEvents watcher.
 /// Synchronizes all mutable state on its private serial queue and detects FSEvents overflow/rescan flags.
 public final class FolderWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.ormma.folderwatcher", qos: .utility)

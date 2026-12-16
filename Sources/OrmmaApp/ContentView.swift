@@ -249,14 +249,6 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-            } else if let actionLabel = banner.actionLabel, banner.opensLicenseSettings {
-                Button(actionLabel) {
-                    state.dismissBanner()
-                    state.openSettings(tab: .license)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(OrmmaTheme.accent)
-                .controlSize(.small)
             } else if let actionLabel = banner.actionLabel, banner.triggersIndexUpgrade {
                 Button(actionLabel) {
                     state.dismissBanner()

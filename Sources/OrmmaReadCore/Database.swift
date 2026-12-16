@@ -106,7 +106,7 @@ public struct ParsedDocumentInput: Sendable {
     }
 }
 
-/// Contiguous row-major int8 vector matrix for fast, low-memory exact cosine search (F-2, PERF-13, PERF-21, P2-17).
+/// Contiguous row-major int8 vector matrix for fast, low-memory exact cosine search.
 /// Uses 4-way unrolled `SIMD16<Int8>` block loads + widening into `SIMD16<Int32>` accumulators,
 /// and automatically builds a coarse-centroid IVF index once `count >= coarseIndexThreshold` (default 50,000).
 public struct QuantizedVectorMatrix: Sendable {
@@ -122,7 +122,7 @@ public struct QuantizedVectorMatrix: Sendable {
     public private(set) var documentKinds: [SourceKind]
     public private(set) var folderIds: [Int64]
     public private(set) var data: [Int8]
-    /// Per-vector dequantization scale (`maxAbs / 127.0`), lifting top-10 agreement with fp32 from ~0.82 to >0.99 (F6).
+    /// Per-vector dequantization scale (`maxAbs / 127.0`), lifting top-10 agreement with fp32 from ~0.82 to >0.99.
     public private(set) var scales: [Float]
     public let coarseIndex: CoarseClusterIndex?
 
@@ -163,7 +163,7 @@ public struct QuantizedVectorMatrix: Sendable {
         return out
     }
 
-    /// Per-vector dynamic-range symmetric int8 quantization (`scale = maxAbs / 127.0`, F6).
+    /// Per-vector dynamic-range symmetric int8 quantization (`scale = maxAbs / 127.0`).
     public static func quantizeScaled(_ vec: [Float]) -> (quantized: [Int8], scale: Float) {
         var maxAbs: Float = 0
         for v in vec {
@@ -180,7 +180,7 @@ public struct QuantizedVectorMatrix: Sendable {
         return (out, scale)
     }
 
-    /// Incrementally appends or updates quantized vectors in-place so background embedding never invalidates the matrix (F6).
+    /// Incrementally appends or updates quantized vectors in-place so background embedding never invalidates the matrix.
     public mutating func appendOrUpdate(chunkId: Int64, kind: SourceKind, folderId: Int64, quantized: [Int8], scale: Float) {
         guard quantized.count == dimension else { return }
         if let existingIdx = chunkIds.firstIndex(of: chunkId) {
@@ -249,7 +249,7 @@ public struct QuantizedVectorMatrix: Sendable {
         return qSimd
     }
 
-    /// Deterministic stride-seeded 1-pass spherical k-means clustering for 50k+ corpora (P2-17).
+    /// Deterministic stride-seeded 1-pass spherical k-means clustering for 50k+ corpora.
     private static func buildCoarseIndex(data: [Int8], rowCount: Int, dimension: Int) -> CoarseClusterIndex {
         let k = min(256, max(16, Int(Double(rowCount).squareRoot().rounded())))
         let simdBlocks = dimension / 16
@@ -447,7 +447,7 @@ public struct QuantizedVectorMatrix: Sendable {
                                 }
                             }
                         } else if totalRows >= 20_000 {
-                            // F6: Multi-core exact scan for large filtered/unindexed corpora (Sendable-clean box for Swift 6)
+                            // Multi-core exact scan for large filtered/unindexed corpora (Sendable-clean box for Swift 6)
                             final class ScanBox: @unchecked Sendable {
                                 let matPtr: UnsafePointer<Int8>
                                 let scalePtr: UnsafePointer<Float>
@@ -601,7 +601,7 @@ public actor OrmmaDatabase {
             guard resolvedPath != ":memory:", FileManager.default.fileExists(atPath: resolvedPath) else {
                 throw OrmmaError.databaseOpenFailed("Index database does not exist at \(resolvedPath)")
             }
-            // Validate SQLite magic header immediately so non-DB files fail loudly at startup (SEC-11).
+            // Validate SQLite magic header immediately so non-DB files fail loudly at startup.
             try Self.validateSQLiteHeader(at: resolvedPath)
         } else if resolvedPath != ":memory:" {
             let parent = URL(fileURLWithPath: resolvedPath).deletingLastPathComponent()
@@ -634,7 +634,7 @@ public actor OrmmaDatabase {
             throw OrmmaError.schemaVersionTooNew(found: foundVersion, supported: Self.currentSchemaVersion)
         }
 
-        // Verify encryption key matches existing encrypted index before reading or mutating (P0-3).
+        // Verify encryption key matches existing encrypted index before reading or mutating.
         if Self.tableExistsStatic(db: handle!, name: "meta") {
             if let canary = Self.readMetaStatic(db: handle!, key: "key_canary") {
                 guard self.crypto.verifyKeyCanary(canary) else {
@@ -659,7 +659,7 @@ public actor OrmmaDatabase {
                 try? Self.execStatic(db: handle!, sql: "PRAGMA mmap_size = 0;")
                 try? Self.execStatic(db: handle!, sql: "PRAGMA temp_store = FILE;")
             }
-            // Verify required schema table exists so corrupt/foreign SQLite files fail loudly at startup (SEC-11).
+            // Verify required schema table exists so corrupt/foreign SQLite files fail loudly at startup.
             guard Self.tableExistsStatic(db: handle!, name: "folders") else {
                 sqlite3_close(handle)
                 throw OrmmaError.databaseOpenFailed("File is not a valid Ormma index database.")
@@ -684,8 +684,8 @@ public actor OrmmaDatabase {
         }
     }
 
-    /// Opens a read-only database cleanly whether it has active WAL/SHM files OR was cleanly closed/copied without WAL/SHM (SEC-11).
-    /// NEVER falls back to `immutable=1` when the database is busy/locked or has a non-empty `-wal` file (P0-4).
+    /// Opens a read-only database cleanly whether it has active WAL/SHM files OR was cleanly closed/copied without WAL/SHM.
+    /// NEVER falls back to `immutable=1` when the database is busy/locked or has a non-empty `-wal` file.
     private static func openReadOnlyWithWALFallback(path: String) throws -> OpaquePointer {
         var handle: OpaquePointer?
         var primaryErrorMessage = "Unable to open database read-only"
@@ -781,7 +781,7 @@ public actor OrmmaDatabase {
 
     private static func hardenDatabaseFilePermissionsAndBackupExclusion(at path: String) {
         let fm = FileManager.default
-        // S4: Exclude the ENTIRE Ormma application-support directory from Time Machine backups
+        // Exclude the ENTIRE Ormma application-support directory from Time Machine backups
         // so WAL/SHM/audit/key files never leak into unencrypted backup snapshots.
         let parentDir = URL(fileURLWithPath: path).deletingLastPathComponent()
         if fm.fileExists(atPath: parentDir.path) {
@@ -977,7 +977,7 @@ public actor OrmmaDatabase {
             if !Self.tableHasColumn(db: db, table: "folders", column: "display_name_enc") {
                 try Self.execStatic(db: db, sql: "ALTER TABLE folders ADD COLUMN display_name_enc BLOB;")
             }
-            // S4: Migrate any legacy plaintext folder paths/names to encrypted blobs + keyed HMAC lookup.
+            // Migrate any legacy plaintext folder paths/names to encrypted blobs + keyed HMAC lookup.
             var selF: OpaquePointer?
             if sqlite3_prepare_v2(db, "SELECT id, path, display_name FROM folders WHERE path_enc IS NULL;", -1, &selF, nil) == SQLITE_OK, let selF {
                 var rows: [(Int64, String, String)] = []
@@ -1646,7 +1646,7 @@ public actor OrmmaDatabase {
         }
     }
 
-    // MARK: - Documents, Content-Hash Reuse (ARCH-09) & Chunks
+    // MARK: - Documents, Content-Hash Reuse & Chunks
 
     public func existingDocumentFingerprints(folderId: Int64) throws -> [String: (id: Int64, hash: String, modifiedAt: Double, fileSize: Int64)] {
         let sql = "SELECT id, path_enc, content_hash, modified_at, file_size FROM documents WHERE folder_id = ?1;"
@@ -1685,7 +1685,7 @@ public actor OrmmaDatabase {
     }
 
     /// Reuses an existing document's encrypted content, chunks, FTS tokens, and int8 vectors when a file
-    /// is renamed or duplicated with identical `content_hash` — zero re-parsing and zero re-embedding (ARCH-09)!
+    /// is renamed or duplicated with identical `content_hash` — zero re-parsing and zero re-embedding!
     @discardableResult
     public func cloneOrRelinkByContentHash(
         contentHash: String,
@@ -1739,7 +1739,7 @@ public actor OrmmaDatabase {
             sqlite3_finalize(checkOld)
 
             if let oldId {
-                // If the document title came from the old filename, update it to match the new filename (P2-1).
+                // If the document title came from the old filename, update it to match the new filename.
                 let oldStem = URL(fileURLWithPath: oldPathToMove).deletingPathExtension().lastPathComponent
                 let oldFile = URL(fileURLWithPath: oldPathToMove).lastPathComponent
                 let newStem = URL(fileURLWithPath: newPath).deletingPathExtension().lastPathComponent
@@ -2271,7 +2271,7 @@ public actor OrmmaDatabase {
             try? exec("ROLLBACK;")
             throw error
         }
-        // F6: Incrementally append/update the cached vector matrix in-place instead of dropping 100k rows!
+        // Incrementally append/update the cached vector matrix in-place instead of dropping 100k rows!
         if var mat = cachedVectorMatrix, mat.coarseIndex == nil {
             for item in quantizedUpdates where item.qVec.count == mat.dimension {
                 mat.appendOrUpdate(
@@ -2387,7 +2387,7 @@ public actor OrmmaDatabase {
         if let fid = folderIdFilter, let allowed = allowedFolderIds, !allowed.contains(fid) { return [] }
 
         // Push folder/kind/MCP scope predicates directly into the blind `scope` FTS5 column
-        // so scoped queries NEVER miss matches behind a global LIMIT 250 truncation (P1-1)!
+        // so scoped queries NEVER miss matches behind a global LIMIT 250 truncation!
         var scopeClauses: [String] = []
         if let kindFilter {
             scopeClauses.append("scope:\(crypto.scopeToken(kind: kindFilter))")
@@ -2427,8 +2427,8 @@ public actor OrmmaDatabase {
     }
 
     /// Vector top-K search over narrow `chunk_vectors` int8 table:
-    /// - `lowMemoryMode == true` (MCP): streams directly from SQLite in < 2 MB heap (PERF-15 <= 30 MB RSS!).
-    /// - `lowMemoryMode == false` (App/Eval): loads contiguous int8 matrix once with `PRAGMA data_version` sync (PERF-21 <= 1 s, PERF-13 <= +100 MB!).
+    /// - `lowMemoryMode == true` (MCP): streams directly from SQLite in < 2 MB heap (<= 30 MB RSS!).
+    /// - `lowMemoryMode == false` (App/Eval): loads contiguous int8 matrix once with `PRAGMA data_version` sync (<= 1 s, <= +100 MB!).
     public func searchVectorsTopK(
         queryVector: [Float],
         kindFilter: SourceKind? = nil,

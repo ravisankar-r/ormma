@@ -1,7 +1,7 @@
 import Foundation
 import NaturalLanguage
 
-/// Explicit temporal recency & sender metadata hints extracted from natural queries (P2-14).
+/// Explicit temporal recency & sender metadata hints extracted from natural queries.
 public struct QueryMetadataHints: Sendable, Equatable {
     public let modifiedAfter: Date?
     public let modifiedBefore: Date?
@@ -70,7 +70,7 @@ public struct QueryMetadataHints: Sendable, Equatable {
 }
 
 /// Bounded thread-safe cache of folded/stemmed chunk tokens so fusion doesn't re-fold and re-stem
-/// the same chunks on every query (F6).
+/// the same chunks on every query.
 private final class FusionChunkTokenCache: @unchecked Sendable {
     static let shared = FusionChunkTokenCache()
 
@@ -149,7 +149,7 @@ public struct HybridSearchEngine: Sendable {
         let queryLang = OnDeviceEmbedder.detectLanguage(for: trimmed)
         let metadataHints = QueryMetadataHints.extract(from: trimmed)
 
-        // 1. Lexical retrieval via HMAC-blind-indexed contentless FTS5 (F-3 / PERF-22):
+        // 1. Lexical retrieval via HMAC-blind-indexed contentless FTS5:
         //    - Run strict AND first with native FTS5 ORDER BY rank.
         //    - Skip expensive OR scan whenever strict AND already returns >= max(6, limit) hits.
         //    - When OR is needed, filter ultra-high-frequency terms via fts5vocab and pick rarest terms first.
@@ -161,7 +161,7 @@ public struct HybridSearchEngine: Sendable {
         let ultraCommonCutoff = max(500, totalChunks / 5)
 
         // When a query has > 6 content terms OR we are on a large corpus, inspect term df first
-        // so late entities are never dropped (P1-6) and ultra-common terms never force a 100k BM25 sort (PERF-22).
+        // so late entities are never dropped and ultra-common terms never force a 100k BM25 sort.
         var orderedStrictTerms = contentTerms
         var cachedTermFreqs: [(term: String, df: Int)]?
         if contentTerms.count > 6 || isLargeCorpus {
@@ -224,7 +224,7 @@ public struct HybridSearchEngine: Sendable {
             if !existingRare.isEmpty {
                 selectedForRelaxed = Array(existingRare.prefix(6))
             } else {
-                // All matching terms are very common: try AND of the 2 rarest terms before any OR scan (PERF-22)!
+                // All matching terms are very common: try AND of the 2 rarest terms before any OR scan!
                 let sortedExisting = termFreqs.filter { $0.df > 0 }.sorted { $0.df < $1.df }.map(\.term)
                 if sortedExisting.count >= 2,
                    let pairAnd = await database.buildBlindFTSQuery(terms: Array(sortedExisting.prefix(2)), phrases: quotedPhrases, requireAll: true) {
@@ -290,7 +290,7 @@ public struct HybridSearchEngine: Sendable {
             }
         }
 
-        // 2. Fast int8 vector similarity (F-2 / PERF-15 / PERF-21) using asymmetric BGE query embedding when CoreML is active
+        // 2. Fast int8 vector similarity using asymmetric BGE query embedding when CoreML is active
         let usesNeural = embedder.usesNeuralBiEncoder
         let queryVector = embedder.embedQuery(trimmed)
         let topSemantic = try await database.searchVectorsTopK(
@@ -338,7 +338,7 @@ public struct HybridSearchEngine: Sendable {
         let maxBM25 = max(bm25Map.values.max() ?? 1.0, 1.0)
         let rrfK = 40.0
 
-        // 4. First-pass hybrid RRF scoring + lightweight token-level MaxSim rerank on top candidates (ANS-19)
+        // 4. First-pass hybrid RRF scoring + lightweight token-level MaxSim rerank on top candidates
         var hits: [SearchHit] = []
         hits.reserveCapacity(chunksById.count)
 

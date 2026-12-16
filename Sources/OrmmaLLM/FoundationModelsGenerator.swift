@@ -6,7 +6,7 @@ import FoundationModels
 #endif
 
 /// Runtime availability and structured grounded answer synthesis via Apple Foundation Models
-/// (macOS 26+ on Apple Silicon, zero extra download, 100% on-device — P1(a)).
+/// (macOS 26+ on Apple Silicon, zero extra download, 100% on-device).
 public enum AppleFoundationModelsSupport {
     public static var isAvailable: Bool {
         #if canImport(FoundationModels) && arch(arm64)

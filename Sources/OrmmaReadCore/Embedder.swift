@@ -122,7 +122,7 @@ public final class OnDeviceEmbedder: @unchecked Sendable {
     }
 
     /// Single canonical passage embedding input builder shared by both inline parsing and Phase-2 deferred embedding
-    /// so a file always gets the exact same vector regardless of batch size (F5 correctness fix).
+    /// so a file always gets the exact same vector regardless of batch size.
     public static func contextualEmbedInput(
         title: String,
         kind: SourceKind,
@@ -144,7 +144,7 @@ public final class OnDeviceEmbedder: @unchecked Sendable {
         return "[\(meta.joined(separator: " | "))]\n\(text)"
     }
 
-    /// Batches multiple passages through CoreML's native batch scheduler (P1-6), falling back per-item if CoreML is unavailable.
+    /// Batches multiple passages through CoreML's native batch scheduler, falling back per-item if CoreML is unavailable.
     public func embedBatch(_ texts: [String]) -> [[Float]] {
         guard !texts.isEmpty else { return [] }
         if CoreMLBiEncoder.shared.isAvailable {
@@ -529,7 +529,7 @@ public enum TextTokenizer {
     ]
 
     public static func allTokens(from text: String) -> [String] {
-        // Normalize curly apostrophes/quotes to ASCII straight apostrophe so "Sarah’s" and "Sarah's" match identically (P1-6).
+        // Normalize curly apostrophes/quotes to ASCII straight apostrophe so "Sarah’s" and "Sarah's" match identically.
         let normalized = text
             .replacingOccurrences(of: "\u{2019}", with: "'")
             .replacingOccurrences(of: "\u{2018}", with: "'")

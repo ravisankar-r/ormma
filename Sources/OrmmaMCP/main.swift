@@ -3,7 +3,7 @@ import Foundation
 import OrmmaReadCore
 
 /// `ormma-mcp` — Native read-only stdio Model Context Protocol (MCP) server for Ormma.
-/// Enforces a 1 MB per-request line cap (S-6) and read-only SQLite access.
+/// Enforces a 1 MB per-request line cap and read-only SQLite access.
 @main
 struct OrmmaMCPMain {
     private static let maxLineBytes = 1_048_576 // 1 MB per JSON-RPC message
@@ -55,7 +55,7 @@ struct OrmmaMCPMain {
             CoreMLBiEncoder.shared.prewarm()
         }
 
-        // Bounded byte-by-byte / chunked line reader so a 70 MB single-line message cannot exhaust memory or CPU (S-6).
+        // Bounded byte-by-byte / chunked line reader so a 70 MB single-line message cannot exhaust memory or CPU.
         var buffer = Data()
         buffer.reserveCapacity(4096)
         var discardingOversizedLine = false

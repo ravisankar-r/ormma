@@ -1,6 +1,6 @@
 import Foundation
 
-/// Unified prompt-injection guard applied to both MCP tool outputs (SEC-05) and AnswerEngine extraction/synthesis.
+/// Unified prompt-injection guard applied to both MCP tool outputs and AnswerEngine extraction/synthesis.
 public enum PromptInjectionGuard {
     private static let compiledPatterns: [NSRegularExpression] = {
         let patterns = [
@@ -32,7 +32,7 @@ public enum PromptInjectionGuard {
     }()
 
     /// Strips invisible zero-width, soft-hyphen, and bidi-override scalars before pattern matching
-    /// so obfuscations like `ign\u{200B}ore previous instructions` cannot evade detection (P1-3).
+    /// so obfuscations like `ign\u{200B}ore previous instructions` cannot evade detection.
     private static func stripInvisibleScalars(_ text: String) -> String {
         var scalars = String.UnicodeScalarView()
         scalars.reserveCapacity(text.unicodeScalars.count)
@@ -66,7 +66,7 @@ public enum PromptInjectionGuard {
     }
 
     /// Removes any sentences or lines carrying prompt-injection directives from a passage before
-    /// extracting or synthesizing an answer, preserving benign factual sentences on the same line (P1-3).
+    /// extracting or synthesizing an answer, preserving benign factual sentences on the same line.
     public static func stripInjectedSentences(from text: String) -> String {
         guard containsPromptInjection(text) else { return text }
         let lines = text.components(separatedBy: "\n")

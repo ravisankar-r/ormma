@@ -19,7 +19,7 @@ public enum CoreMLModelLocator {
         let fm = FileManager.default
         var candidates: [URL] = []
 
-        // Bundle-only loading in release builds (S1): never accept untrusted CWD or ORMMA_MODELS_DIR in production,
+        // Bundle-only loading in release builds: never accept untrusted CWD or ORMMA_MODELS_DIR in production,
         // and never embed `#filePath` (which leaks the developer's macOS username into shipped binaries).
         #if DEBUG
         if let envDir = ProcessInfo.processInfo.environment["ORMMA_MODELS_DIR"], !envDir.isEmpty {
@@ -70,7 +70,7 @@ public enum CoreMLModelLocator {
         return nil
     }
 
-    /// Verifies compiled-in SHA-256 digests (S1) for all manifest files matching `prefixes` in `dir`.
+    /// Verifies compiled-in SHA-256 digests for all manifest files matching `prefixes` in `dir`.
     /// Uses streaming chunk reads so multi-tens-of-MB files don't spike RAM.
     public static func verifyIntegrity(prefixes: [String], in dir: URL) -> Bool {
         let expected = BundledModelIntegrity.expectedFileSHA256
@@ -280,7 +280,7 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
     private var queryCache: [String: [Float]] = [:]
     private var lastUsedAt: Date = Date()
 
-    /// Unloads resident bi-encoder weights when idle to reclaim RAM (F3).
+    /// Unloads resident bi-encoder weights when idle to reclaim RAM.
     public func unloadIfIdle(olderThan seconds: TimeInterval = 300) {
         lock.lock()
         defer { lock.unlock() }
@@ -329,7 +329,7 @@ public final class CoreMLBiEncoder: @unchecked Sendable {
         let bertURL = dir.appendingPathComponent(CoreMLModelLocator.bertVocabFilename)
         guard FileManager.default.fileExists(atPath: modelURL.path) else { return }
 
-        // S1: Verify compiled-in SHA-256 digests before loading CoreML model weights.
+        // Verify compiled-in SHA-256 digests before loading CoreML model weights.
         if !CoreMLModelLocator.verifyIntegrity(
             prefixes: [CoreMLModelLocator.biEncoderFilename, CoreMLModelLocator.biEncoderEmb4Filename, CoreMLModelLocator.spmVocabBinFilename],
             in: dir
@@ -644,7 +644,7 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
     private var embTable: MappedEmb4Table?
     private var lastUsedAt: Date = Date()
 
-    /// Unloads resident cross-encoder weights when idle to reclaim RAM (F3).
+    /// Unloads resident cross-encoder weights when idle to reclaim RAM.
     public func unloadIfIdle(olderThan seconds: TimeInterval = 300) {
         lock.lock()
         defer { lock.unlock() }
@@ -829,8 +829,8 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
         }
     }
 
-    /// Scores multiple `(query, passage)` pairs via CoreML's native `predictions(fromBatch:)` scheduler (P1-6),
-    /// draining autorelease pools per bucket to prevent unbounded MLMultiArray retention (F1).
+    /// Scores multiple `(query, passage)` pairs via CoreML's native `predictions(fromBatch:)` scheduler,
+    /// draining autorelease pools per bucket to prevent unbounded MLMultiArray retention.
     public func scoreAll(query: String, passages: [String]) -> [Score?] {
         guard !passages.isEmpty else { return [] }
         if passages.count == 1 { return [score(query: query, passage: passages[0])] }
@@ -890,7 +890,7 @@ public final class CoreMLCrossEncoder: @unchecked Sendable {
 ///   - `deepset/xlm-roberta-base-squad2` (100+ languages, cased, split `.emb4` + int8 body, shared `spm_vocab.bin`)
 ///   - Legacy `deepset/minilm-uncased-squad2` (English WordPiece fallback)
 /// Jointly determines whether a passage answers the question (`margin = spanScore - nullScore`)
-/// AND returns the top-5 candidate verbatim spans + exact character offsets inside the passage (P1(c), P9, P10, 1a, 1c).
+/// AND returns the top-5 candidate verbatim spans + exact character offsets inside the passage.
 public final class CoreMLExtractiveQAReader: @unchecked Sendable {
     public static let shared = CoreMLExtractiveQAReader()
 
@@ -1021,7 +1021,7 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         }
     }
 
-    /// Reads a passage using overlapping sliding windows (P9) with a consistent `[Document | Section]` header
+    /// Reads a passage using overlapping sliding windows with a consistent `[Document | Section]` header
     /// and returns the highest-margin extractive span (+ top candidate spans) across all windows.
     public func read(query: String, passage: String, header: String? = nil) -> SpanResult? {
         lock.lock()
@@ -1306,7 +1306,7 @@ public final class CoreMLExtractiveQAReader: @unchecked Sendable {
         )
     }
 
-    /// Splits a passage into overlapping word windows while recording exact character offsets (P9).
+    /// Splits a passage into overlapping word windows while recording exact character offsets.
     public static func slidingWindows(
         for text: String,
         maxWords: Int = 140,
@@ -1365,7 +1365,7 @@ public final class CoreMLNeuralPrewarmer: @unchecked Sendable {
         didStart = true
         lock.unlock()
 
-        // F3: Prewarm ONLY the lightweight bi-encoder at launch (and start a periodic idle unloader);
+        // Prewarm ONLY the lightweight bi-encoder at launch (and start a periodic idle unloader);
         // keep heavier answer/rerank models lazy-loaded on first question so idle RAM stays low.
         Task.detached(priority: .utility) {
             CoreMLBiEncoder.shared.prewarm()

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Append-only local audit log (`mcp-audit.jsonl`, mode 0600, excluded from backups)
-/// recording every MCP tool call made by external AI assistants (P-1, P1-2).
+/// recording every MCP tool call made by external AI assistants.
 /// Each entry is AES-256-GCM encrypted with the local index key (`ENC1:<base64>`) so queries
 /// and filenames never sit on disk in plaintext. Uses POSIX `O_APPEND` writes for multi-process
 /// atomicity, `fcntl`-guarded 5 MB rotation, and bounded 256 KB tail reads.
@@ -35,7 +35,7 @@ public struct MCPAuditLog: Sendable {
               let jsonString = String(data: jsonData, encoding: .utf8) else { return }
 
         let activeCrypto = crypto ?? (try? IndexCryptoStore(databasePath: databasePath, readOnly: true))
-        // S6: Never fall back to plaintext JSON on disk if encryption key cannot be opened.
+        // Never fall back to plaintext JSON on disk if encryption key cannot be opened.
         guard let activeCrypto,
               let encryptedBlob = try? activeCrypto.encryptText(jsonString, compress: false) else {
             return

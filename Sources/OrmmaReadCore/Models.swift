@@ -347,7 +347,7 @@ public struct LocalModelInfo: Identifiable, Hashable, Sendable {
 }
 
 /// Protocol decoupling AnswerEngine (in slim OrmmaReadCore) from LocalLLMClient (in OrmmaCore)
-/// so `ormma-mcp` links zero networking/CFNetwork code (PRIV-02).
+/// so `ormma-mcp` links zero networking/CFNetwork code.
 public protocol LocalAnswerGenerator: Sendable {
     func synthesizeGroundedAnswer(
         question: String,
@@ -357,7 +357,7 @@ public protocol LocalAnswerGenerator: Sendable {
     ) async throws -> String
 }
 
-/// Optional capability protocol for macOS 26 Apple Silicon on-device Foundation Models (P1(a)).
+/// Optional capability protocol for macOS 26 Apple Silicon on-device Foundation Models.
 public protocol OnDeviceFoundationModelGenerator: LocalAnswerGenerator {
     var isAppleFoundationModelAvailable: Bool { get }
     func synthesizeWithAppleFoundationModels(
@@ -376,7 +376,6 @@ public enum IndexedFileStatusKind: String, Codable, Hashable, Sendable {
     case skippedBinary
     case skippedSymlinkEscape
     case skippedUnsupported
-    case skippedTrialLimit
     case skippedEmpty
     case skippedEncrypted
     case failed
@@ -391,7 +390,6 @@ public enum IndexedFileStatusKind: String, Codable, Hashable, Sendable {
         case .skippedBinary: return "Skipped (binary file)"
         case .skippedSymlinkEscape: return "Skipped (symlink outside folder)"
         case .skippedUnsupported: return "Skipped (unsupported)"
-        case .skippedTrialLimit: return "Skipped (trial limit reached)"
         case .skippedEmpty: return "Skipped (no readable text)"
         case .skippedEncrypted: return "Password-protected"
         case .failed: return "Failed to read"
@@ -399,7 +397,7 @@ public enum IndexedFileStatusKind: String, Codable, Hashable, Sendable {
     }
 }
 
-/// Instant preliminary source hit surfaced by hybrid retrieval (<100 ms) while neural cross-encoder verifies (P1-8).
+/// Instant preliminary source hit surfaced by hybrid retrieval (<100 ms) while neural cross-encoder verifies.
 public struct PreliminarySourceHit: Identifiable, Hashable, Sendable {
     public var id: Int64 { documentId }
     public let documentId: Int64

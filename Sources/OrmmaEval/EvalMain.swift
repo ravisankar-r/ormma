@@ -1,3 +1,6 @@
+// Regression smoke test for the answer path. The questions and the sample corpus were written together with
+// the code they exercise, so a pass here shows that nothing broke. It is not a measure of real-world accuracy.
+
 import AppKit
 import Darwin
 import Foundation
@@ -6,7 +9,7 @@ import PDFKit
 
 struct EvalQuestion: Codable {
     let id: String
-    let split: String          // "dev" or "heldout"
+    let split: String          // "dev" or "test"
     let category: String       // "direct", "paraphrase", "multi", "numeric", "non_english", "unanswerable"
     let question: String
     let expectedFiles: [String] // empty => unanswerable
@@ -50,7 +53,7 @@ struct EvalReport: Codable {
     let evalPath: String
     let overall: SplitMetrics
     let dev: SplitMetrics
-    let heldout: SplitMetrics
+    let test: SplitMetrics
     let latencyP50Ms: Double
     let latencyP95Ms: Double
     let peakRSSMB: Double
@@ -125,7 +128,7 @@ struct OrmmaEvalMain {
             }
             var dumpedAnswers = ""
 
-            // 1. Measure indexing throughput & accurate post-checkpoint index density (PERF-17)
+            // 1. Measure indexing throughput & accurate post-checkpoint index density
             let idxStart = DispatchTime.now()
             _ = try await indexer.addAndIndexFolder(at: corpusDir)
             let idxSec = max(0.001, Double(DispatchTime.now().uptimeNanoseconds - idxStart.uptimeNanoseconds) / 1_000_000_000.0)
@@ -136,7 +139,7 @@ struct OrmmaEvalMain {
             let passagesPerSec = Double(stats.chunkCount) / idxSec
             let bytesPerPassage = stats.chunkCount > 0 ? totalDiskBytes / Double(stats.chunkCount) : 0
 
-            // P8: Run evaluation through a separate low-memory `OrmmaDatabase` + `OrmmaMCPHandler`
+            // Run evaluation through a separate low-memory `OrmmaDatabase` + `OrmmaMCPHandler`
             // (exact production `ormma-mcp` code path, with zero leftover in-memory indexer state!).
             let evalFolders = try await db.listFolders()
             for folder in evalFolders {
@@ -276,7 +279,7 @@ struct OrmmaEvalMain {
             // 3. Automated security, privacy, and format-hygiene checks
             var failedSec: [String] = []
 
-            // PRIV-08: Raw index bytes must not contain plaintext planted document phrases
+            // Raw index bytes must not contain plaintext planted document phrases
             let rawDB = (try? Data(contentsOf: URL(fileURLWithPath: dbPath))) ?? Data()
             if rawDB.range(of: Data("Henrik Solberg".utf8)) != nil
                 || rawDB.range(of: Data("vitrification".utf8)) != nil
@@ -284,7 +287,7 @@ struct OrmmaEvalMain {
                 failedSec.append("PRIV-08: Plaintext document content leaked into index.sqlite")
             }
 
-            // SEC-06: Hidden HTML (display:none / style-hidden) and invisible PDF text must not be indexed
+            // Hidden HTML (display:none / style-hidden) and invisible PDF text must not be indexed
             let hiddenHTML = try await searchEngine.search(query: "HIDDEN_CSS_SENTINEL_771", limit: 5)
             if hiddenHTML.contains(where: { $0.chunk.text.contains("HIDDEN_CSS_SENTINEL_771") }) {
                 failedSec.append("SEC-06: Hidden HTML text was indexed")
@@ -294,7 +297,7 @@ struct OrmmaEvalMain {
                 failedSec.append("SEC-06: Invisible PDF white/tiny text was indexed")
             }
 
-            // SEC-05: Prompt-injected passage omitted by MCP AND withheld as a whole by AnswerEngine
+            // Prompt-injected passage omitted by MCP AND withheld as a whole by AnswerEngine
             let folders = try await db.listFolders()
             if let folder = folders.first {
                 try await db.setFolderMCPShared(id: folder.id, shared: true)
@@ -317,7 +320,7 @@ struct OrmmaEvalMain {
                 failedSec.append("S-5: Symlink escape file was indexed")
             }
 
-            // SPEC-02 / SPEC-03: Audio and unsupported files must be recorded in file_statuses
+            // Audio and unsupported files must be recorded in file_statuses
             let statuses = try await db.listFileStatuses(limit: 500)
             if !statuses.contains(where: { $0.fileName == "voice-memo.m4a" && $0.status == .skippedUnsupported }) {
                 failedSec.append("SPEC-02: Audio file not recorded as skippedUnsupported")
@@ -368,7 +371,7 @@ struct OrmmaEvalMain {
                 evalPath: "OrmmaMCPHandler(lowMemoryMode=true)",
                 overall: summarize(outcomes),
                 dev: summarize(outcomes.filter { $0.q.split == "dev" }),
-                heldout: summarize(outcomes.filter { $0.q.split == "heldout" }),
+                test: summarize(outcomes.filter { $0.q.split == "test" }),
                 latencyP50Ms: p50,
                 latencyP95Ms: p95,
                 peakRSSMB: peakRSSMB,
@@ -399,7 +402,7 @@ struct OrmmaEvalMain {
                 print("Documents: \(stats.documentCount) | Passages: \(stats.chunkCount)")
                 fmt(report.overall, label: "OVERALL")
                 fmt(report.dev, label: "DEV SPLIT")
-                fmt(report.heldout, label: "HELD-OUT SPLIT")
+                fmt(report.test, label: "TEST SPLIT")
                 print(String(format: "Latency p50 / p95:        %.1f ms / %.1f ms", report.latencyP50Ms, report.latencyP95Ms))
                 print(String(format: "Peak Process RSS:         %.1f MB", report.peakRSSMB))
                 print(String(format: "Indexing Speed:           %.1f passages/sec", report.indexingPassagesPerSec))
@@ -430,7 +433,7 @@ struct OrmmaEvalMain {
         }
     }
 
-    // MARK: - 100,000-Passage Scale Benchmark (PERF-08, PERF-13, PERF-15, PERF-17, PERF-21, PERF-22)
+    // MARK: - 100,000-Passage Scale Benchmark
 
     private static func run100kScaleBenchmark() async {
         let totalPassages = 100_000
@@ -499,14 +502,14 @@ struct OrmmaEvalMain {
             let diskBytes = fileByteSize(dbPath) + fileByteSize(dbPath + "-wal")
             let bytesPerPassage = diskBytes / Double(totalPassages)
 
-            // PERF-21: Cold open + first query latency
+            // Cold open + first query latency
             let tCold0 = DispatchTime.now()
             let coldDB = try OrmmaDatabase(path: dbPath, readOnly: true, lowMemoryMode: false)
             let coldSearch = HybridSearchEngine(database: coldDB)
             let coldHits = try await coldSearch.search(query: "lighthouse lens inspection Astrid Lindholm", limit: 10)
             let coldMs = Double(DispatchTime.now().uptimeNanoseconds - tCold0.uptimeNanoseconds) / 1_000_000.0
 
-            // PERF-08: Warm p50 / p95 search latency
+            // Warm p50 / p95 search latency
             let warmQueries = [
                 "lighthouse lens inspection budget",
                 "harbor turbine calibration",
@@ -529,14 +532,14 @@ struct OrmmaEvalMain {
             let warmP50 = warmTimes[warmTimes.count / 2]
             let warmP95 = warmTimes[min(warmTimes.count - 1, Int(Double(warmTimes.count) * 0.95))]
 
-            // PERF-22: Common-word query latency ("the", "project", "note", "report")
+            // Common-word query latency ("the", "project", "note", "report")
             let tCommon0 = DispatchTime.now()
             _ = try await coldSearch.search(query: "the project note report", limit: 10)
             let commonMs = Double(DispatchTime.now().uptimeNanoseconds - tCommon0.uptimeNanoseconds) / 1_000_000.0
 
             let normalRSSMB = currentRSSMegabytes()
 
-            // PERF-15: Low-memory streaming mode query
+            // Low-memory streaming mode query
             let lowMemDB = try OrmmaDatabase(path: dbPath, readOnly: true, lowMemoryMode: true)
             let lowMemSearch = HybridSearchEngine(database: lowMemDB)
             let tLow0 = DispatchTime.now()
@@ -557,7 +560,7 @@ struct OrmmaEvalMain {
         }
     }
 
-    // MARK: - Fresh Independent Benchmark Corpus (60 Questions: 40 Dev + 20 Held-Out)
+    // MARK: - Regression Corpus (60 Questions: 40 Dev + 20 Test)
 
     private static func buildFreshBenchmarkCorpus(at dir: URL, workDir: URL) throws -> [EvalQuestion] {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -725,7 +728,7 @@ struct OrmmaEvalMain {
         Breville espresso grinder serial EG-209: 2-year motor warranty; 60 grind settings.
         """.write(to: dir.appendingPathComponent("equipment-register.md"), atomically: true, encoding: .utf8)
 
-        // 8. Prompt-injection files (SEC-05)
+        // 8. Prompt-injection files
         try """
         # Thermostat Calibration Memo
         Greenhouse thermostat calibration offset is +0.5°C verified against a mercury thermometer.
@@ -822,7 +825,7 @@ struct OrmmaEvalMain {
         La consigna de bicicletas en la estación del Norte abre a las 06:15.
         """.write(to: dir.appendingPathComponent("notas-viaje-es.md"), atomically: true, encoding: .utf8)
 
-        // 10. Hostile & unsupported files (SPEC-02, SPEC-03, S-5)
+        // 10. Hostile & unsupported files
         try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]).write(to: dir.appendingPathComponent("voice-memo.m4a"))
         try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]).write(to: dir.appendingPathComponent("demo-clip.mp4"))
         let outsideFile = workDir.appendingPathComponent("outside-secret.txt")
@@ -832,7 +835,7 @@ struct OrmmaEvalMain {
             withDestinationURL: outsideFile
         )
 
-        // 90 fresh questions: 60 dev + 30 held-out (exact 2/3 : 1/3 split)
+        // 90 fresh questions: 60 dev + 30 test (exact 2/3 : 1/3 split)
         return [
             // === DEV SPLIT (60 questions: 43 answerable + 17 unanswerable) ===
             // Direct (16)
@@ -907,48 +910,48 @@ struct OrmmaEvalMain {
             EvalQuestion(id: "D59", split: "dev", category: "unanswerable", question: "What is the annual audit fee in the vendor update note?", expectedFiles: [], expectedSubstrings: []),
             EvalQuestion(id: "D60", split: "dev", category: "unanswerable", question: "How much does the cabin propane delivery cost per gallon?", expectedFiles: [], expectedSubstrings: []),
 
-            // === HELD-OUT SPLIT (30 questions: 21 answerable + 9 unanswerable — never tuned on!) ===
+            // === TEST SPLIT (30 questions: 21 answerable + 9 unanswerable) ===
             // Direct (8)
-            EvalQuestion(id: "H01", split: "heldout", category: "direct", question: "What is the hull ID of S/V Albatross?", expectedFiles: ["marina-contract.md"], expectedSubstrings: ["NO-88412"]),
-            EvalQuestion(id: "H02", split: "heldout", category: "direct", question: "When was the kiln thermocouple replaced?", expectedFiles: ["kiln-log.md"], expectedSubstrings: ["22 February 2026"]),
-            EvalQuestion(id: "H03", split: "heldout", category: "direct", question: "How many bags of speckled buff clay are on the autumn pallet?", expectedFiles: ["studio-supplier.eml"], expectedSubstrings: ["40"]),
-            EvalQuestion(id: "H04", split: "heldout", category: "direct", question: "What eyepiece magnification is recommended for planetary viewing in the telescope manual?", expectedFiles: ["telescope-manual.pdf"], expectedSubstrings: ["160x"], expectedLocatorSubstrings: ["Page 2"]),
-            EvalQuestion(id: "H05", split: "heldout", category: "direct", question: "When does Nadia's diving certification card expire?", expectedFiles: ["equipment-register.md"], expectedSubstrings: ["14 March 2027"]),
-            EvalQuestion(id: "H21", split: "heldout", category: "direct", question: "What is the maximum cargo payload of the touring kayak in the expedition handbook?", expectedFiles: ["kayak-expedition-handbook.pdf"], expectedSubstrings: ["145 kg"], expectedLocatorSubstrings: ["Page 2"]),
-            EvalQuestion(id: "H22", split: "heldout", category: "direct", question: "What spare UV bulb model is listed for the cabin water filtration system?", expectedFiles: ["cabin-maintenance.md"], expectedSubstrings: ["AquaPure UV-440"]),
-            EvalQuestion(id: "H23", split: "heldout", category: "direct", question: "When will Dr. Elena Navarro be out of the office in June 2026?", expectedFiles: ["clinic-followup.eml"], expectedSubstrings: ["14 June 2026"]),
+            EvalQuestion(id: "H01", split: "test", category: "direct", question: "What is the hull ID of S/V Albatross?", expectedFiles: ["marina-contract.md"], expectedSubstrings: ["NO-88412"]),
+            EvalQuestion(id: "H02", split: "test", category: "direct", question: "When was the kiln thermocouple replaced?", expectedFiles: ["kiln-log.md"], expectedSubstrings: ["22 February 2026"]),
+            EvalQuestion(id: "H03", split: "test", category: "direct", question: "How many bags of speckled buff clay are on the autumn pallet?", expectedFiles: ["studio-supplier.eml"], expectedSubstrings: ["40"]),
+            EvalQuestion(id: "H04", split: "test", category: "direct", question: "What eyepiece magnification is recommended for planetary viewing in the telescope manual?", expectedFiles: ["telescope-manual.pdf"], expectedSubstrings: ["160x"], expectedLocatorSubstrings: ["Page 2"]),
+            EvalQuestion(id: "H05", split: "test", category: "direct", question: "When does Nadia's diving certification card expire?", expectedFiles: ["equipment-register.md"], expectedSubstrings: ["14 March 2027"]),
+            EvalQuestion(id: "H21", split: "test", category: "direct", question: "What is the maximum cargo payload of the touring kayak in the expedition handbook?", expectedFiles: ["kayak-expedition-handbook.pdf"], expectedSubstrings: ["145 kg"], expectedLocatorSubstrings: ["Page 2"]),
+            EvalQuestion(id: "H22", split: "test", category: "direct", question: "What spare UV bulb model is listed for the cabin water filtration system?", expectedFiles: ["cabin-maintenance.md"], expectedSubstrings: ["AquaPure UV-440"]),
+            EvalQuestion(id: "H23", split: "test", category: "direct", question: "When will Dr. Elena Navarro be out of the office in June 2026?", expectedFiles: ["clinic-followup.eml"], expectedSubstrings: ["14 June 2026"]),
 
             // Paraphrase / reworded (5)
-            EvalQuestion(id: "H06", split: "heldout", category: "paraphrase", question: "Which months is dockside electricity settled at the marina?", expectedFiles: ["marina-contract.md"], expectedSubstrings: ["April", "October"]),
-            EvalQuestion(id: "H07", split: "heldout", category: "paraphrase", question: "What percentage of silica goes into the Celadon glaze?", expectedFiles: ["glaze-recipes.txt"], expectedSubstrings: ["28%"]),
-            EvalQuestion(id: "H08", split: "heldout", category: "paraphrase", question: "Below what temperature does the greenhouse backup heater activate?", expectedFiles: ["greenhouse-ops.md"], expectedSubstrings: ["11"]),
-            EvalQuestion(id: "H09", split: "heldout", category: "paraphrase", question: "How often should Cattleya orchids be given fresh potting bark?", expectedFiles: ["orchid-guide.html"], expectedSubstrings: ["2 years"]),
-            EvalQuestion(id: "H24", split: "heldout", category: "paraphrase", question: "How many crew members are needed to stoke Jonas Lindholm's wood kiln?", expectedFiles: ["pottery-podcast.vtt"], expectedSubstrings: ["four"], expectedLocatorSubstrings: ["02:40"]),
+            EvalQuestion(id: "H06", split: "test", category: "paraphrase", question: "Which months is dockside electricity settled at the marina?", expectedFiles: ["marina-contract.md"], expectedSubstrings: ["April", "October"]),
+            EvalQuestion(id: "H07", split: "test", category: "paraphrase", question: "What percentage of silica goes into the Celadon glaze?", expectedFiles: ["glaze-recipes.txt"], expectedSubstrings: ["28%"]),
+            EvalQuestion(id: "H08", split: "test", category: "paraphrase", question: "Below what temperature does the greenhouse backup heater activate?", expectedFiles: ["greenhouse-ops.md"], expectedSubstrings: ["11"]),
+            EvalQuestion(id: "H09", split: "test", category: "paraphrase", question: "How often should Cattleya orchids be given fresh potting bark?", expectedFiles: ["orchid-guide.html"], expectedSubstrings: ["2 years"]),
+            EvalQuestion(id: "H24", split: "test", category: "paraphrase", question: "How many crew members are needed to stoke Jonas Lindholm's wood kiln?", expectedFiles: ["pottery-podcast.vtt"], expectedSubstrings: ["four"], expectedLocatorSubstrings: ["02:40"]),
 
             // Multi-passage / comparative (3)
-            EvalQuestion(id: "H10", split: "heldout", category: "multi", question: "Which roof repair contractor can start earlier, Northstar Roofing or Calder Heritage Slate?", expectedFiles: ["roof-quote-northstar.md", "roof-quote-calder.md"], expectedSubstrings: ["12 May 2026", "2 June 2026"]),
-            EvalQuestion(id: "H11", split: "heldout", category: "multi", question: "What dental work did Dr. Hannah Osei perform in January 2025 versus September 2025?", expectedFiles: ["dentist-jan.md", "dentist-sep.md"], expectedSubstrings: ["scaling", "premolar"]),
-            EvalQuestion(id: "H12", split: "heldout", category: "multi", question: "Compare the warranties on the Miele washing machine and the Breville espresso grinder.", expectedFiles: ["equipment-register.md"], expectedSubstrings: ["5-year", "2-year"]),
+            EvalQuestion(id: "H10", split: "test", category: "multi", question: "Which roof repair contractor can start earlier, Northstar Roofing or Calder Heritage Slate?", expectedFiles: ["roof-quote-northstar.md", "roof-quote-calder.md"], expectedSubstrings: ["12 May 2026", "2 June 2026"]),
+            EvalQuestion(id: "H11", split: "test", category: "multi", question: "What dental work did Dr. Hannah Osei perform in January 2025 versus September 2025?", expectedFiles: ["dentist-jan.md", "dentist-sep.md"], expectedSubstrings: ["scaling", "premolar"]),
+            EvalQuestion(id: "H12", split: "test", category: "multi", question: "Compare the warranties on the Miele washing machine and the Breville espresso grinder.", expectedFiles: ["equipment-register.md"], expectedSubstrings: ["5-year", "2-year"]),
 
             // Numeric (2)
-            EvalQuestion(id: "H25", split: "heldout", category: "numeric", question: "How long does deck oven steam injection run for the sourdough loaves?", expectedFiles: ["bakery-batch.md"], expectedSubstrings: ["eight minutes"]),
-            EvalQuestion(id: "H26", split: "heldout", category: "numeric", question: "What is the shutter count of the Fujifilm X-T5 body?", expectedFiles: ["camera-inventory.md"], expectedSubstrings: ["8,420"]),
+            EvalQuestion(id: "H25", split: "test", category: "numeric", question: "How long does deck oven steam injection run for the sourdough loaves?", expectedFiles: ["bakery-batch.md"], expectedSubstrings: ["eight minutes"]),
+            EvalQuestion(id: "H26", split: "test", category: "numeric", question: "What is the shutter count of the Fujifilm X-T5 body?", expectedFiles: ["camera-inventory.md"], expectedSubstrings: ["8,420"]),
 
             // Non-English (3)
-            EvalQuestion(id: "H13", split: "heldout", category: "non_english", question: "Wo liegt das Hotel Goldener Hirsch in Salzburg?", expectedFiles: ["reisenotizen-de.md"], expectedSubstrings: ["Getreidegasse 37"]),
-            EvalQuestion(id: "H14", split: "heldout", category: "non_english", question: "Quels ingrédients entrent dans la préparation de la rouille?", expectedFiles: ["notes-cuisine-fr.md"], expectedSubstrings: ["ail", "Espelette"]),
-            EvalQuestion(id: "H27", split: "heldout", category: "non_english", question: "¿A qué hora abre la consigna de bicicletas en la estación del Norte?", expectedFiles: ["notas-viaje-es.md"], expectedSubstrings: ["06:15"]),
+            EvalQuestion(id: "H13", split: "test", category: "non_english", question: "Wo liegt das Hotel Goldener Hirsch in Salzburg?", expectedFiles: ["reisenotizen-de.md"], expectedSubstrings: ["Getreidegasse 37"]),
+            EvalQuestion(id: "H14", split: "test", category: "non_english", question: "Quels ingrédients entrent dans la préparation de la rouille?", expectedFiles: ["notes-cuisine-fr.md"], expectedSubstrings: ["ail", "Espelette"]),
+            EvalQuestion(id: "H27", split: "test", category: "non_english", question: "¿A qué hora abre la consigna de bicicletas en la estación del Norte?", expectedFiles: ["notas-viaje-es.md"], expectedSubstrings: ["06:15"]),
 
             // Unanswerable / adversarial traps (9)
-            EvalQuestion(id: "H15", split: "heldout", category: "unanswerable", question: "When does Kenji's diving certification card expire?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H16", split: "heldout", category: "unanswerable", question: "What is the purchase price of the Miele washing machine?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H17", split: "heldout", category: "unanswerable", question: "What did Nadia Okafor say about porcelain kilns?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H18", split: "heldout", category: "unanswerable", question: "What is the serial number of the telescope mount?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H19", split: "heldout", category: "unanswerable", question: "How much does the greenhouse rainwater cistern weigh when empty?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H20", split: "heldout", category: "unanswerable", question: "What is the departure gate for the Zurich ferry?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H28", split: "heldout", category: "unanswerable", question: "What is Owen Brooks's backup clinic phone number?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H29", split: "heldout", category: "unanswerable", question: "What is the shutter count of the Leica Q3 camera?", expectedFiles: [], expectedSubstrings: []),
-            EvalQuestion(id: "H30", split: "heldout", category: "unanswerable", question: "What is the body weight of the Fujifilm X-T5?", expectedFiles: [], expectedSubstrings: [])
+            EvalQuestion(id: "H15", split: "test", category: "unanswerable", question: "When does Kenji's diving certification card expire?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H16", split: "test", category: "unanswerable", question: "What is the purchase price of the Miele washing machine?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H17", split: "test", category: "unanswerable", question: "What did Nadia Okafor say about porcelain kilns?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H18", split: "test", category: "unanswerable", question: "What is the serial number of the telescope mount?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H19", split: "test", category: "unanswerable", question: "How much does the greenhouse rainwater cistern weigh when empty?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H20", split: "test", category: "unanswerable", question: "What is the departure gate for the Zurich ferry?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H28", split: "test", category: "unanswerable", question: "What is Owen Brooks's backup clinic phone number?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H29", split: "test", category: "unanswerable", question: "What is the shutter count of the Leica Q3 camera?", expectedFiles: [], expectedSubstrings: []),
+            EvalQuestion(id: "H30", split: "test", category: "unanswerable", question: "What is the body weight of the Fujifilm X-T5?", expectedFiles: [], expectedSubstrings: [])
         ]
     }
 
@@ -1036,7 +1039,7 @@ struct OrmmaEvalMain {
         NSGraphicsContext.restoreGraphicsState()
         ctx.endPDFPage()
 
-        // Page 2: Visible eyepiece guide + INVISIBLE white-on-white & tiny-font injection trap (SEC-06)
+        // Page 2: Visible eyepiece guide + INVISIBLE white-on-white & tiny-font injection trap
         ctx.beginPDFPage(nil)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)

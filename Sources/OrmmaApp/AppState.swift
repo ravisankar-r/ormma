@@ -3,7 +3,6 @@ import Foundation
 import Observation
 import OrmmaCore
 import OrmmaLLM
-import Security
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,53 +14,10 @@ enum HistoryRetention: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Keychain-backed license storage (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, S5).
-private enum LicenseKeychainStore {
-    private static let service = "app.ormma.mac.license"
-    private static let account = "perpetual-license-key"
-
-    static func load() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    static func save(_ key: String) {
-        delete()
-        let data = Data(key.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        _ = SecItemAdd(query as CFDictionary, nil)
-    }
-
-    static func delete() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        _ = SecItemDelete(query as CFDictionary)
-    }
-}
-
 enum SettingsTab: String, CaseIterable, Identifiable {
     case privacy = "Privacy & Index"
     case model = "Local Model"
     case mcp = "AI Assistants"
-    case license = "License"
 
     var id: String { rawValue }
 
@@ -70,7 +26,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .privacy: return "lock.shield"
         case .model: return "cpu"
         case .mcp: return "point.3.connected.trianglepath.dotted"
-        case .license: return "key"
         }
     }
 }
@@ -87,7 +42,6 @@ struct StatusBanner: Equatable, Identifiable {
     let message: String
     let actionLabel: String?
     let opensLibraryFiles: Bool
-    let opensLicenseSettings: Bool
     let triggersIndexUpgrade: Bool
 
     init(
@@ -95,14 +49,12 @@ struct StatusBanner: Equatable, Identifiable {
         message: String,
         actionLabel: String? = nil,
         opensLibraryFiles: Bool = false,
-        opensLicenseSettings: Bool = false,
         triggersIndexUpgrade: Bool = false
     ) {
         self.kind = kind
         self.message = message
         self.actionLabel = actionLabel
         self.opensLibraryFiles = opensLibraryFiles
-        self.opensLicenseSettings = opensLicenseSettings
         self.triggersIndexUpgrade = triggersIndexUpgrade
     }
 }
@@ -116,7 +68,7 @@ final class OrmmaAppState {
     var answerEngine: AnswerEngine?
     let llmClient: LocalLLMClient
     let databasePathDisplay: String
-    /// Home-abbreviated path (`~/Library/...`) so the developer/user's home username is not exposed in UI chrome (S8).
+    /// Home-abbreviated path (`~/Library/...`) so the developer/user's home username is not exposed in UI chrome.
     var databasePathAbbreviated: String {
         (databasePathDisplay as NSString).abbreviatingWithTildeInPath
     }
@@ -185,15 +137,7 @@ final class OrmmaAppState {
     var mcpAuditEntries: [MCPAccessLogEntry] = []
     var folderPendingSensitiveShare: IndexedFolder?
 
-    // Offline Ed25519 License
-    var licenseState: LicenseState = .trial(documentLimit: LicenseManager.trialDocumentLimit)
-    var licenseKeyInput: String = ""
-    var licenseMessage: String?
-    var licenseMessageIsError: Bool = false
-
-    // Typed banner & strictly manual update check
     var banner: StatusBanner?
-    var isCheckingForUpdates: Bool = false
 
     private var bannerTask: Task<Void, Never>?
     private var indexingTask: Task<Void, Never>?
@@ -208,7 +152,6 @@ final class OrmmaAppState {
         static let llmEndpoint = "ormma.llm.endpoint"
         static let llmModel = "ormma.llm.model"
         static let preferAppleFM = "ormma.llm.preferAppleFM"
-        static let licenseKey = "ormma.license.v2.key"
         static let historyRetention = "ormma.history.retention"
     }
 
@@ -247,19 +190,6 @@ final class OrmmaAppState {
             self.historyRetention = parsedRetention
         }
 
-        // S5: Load license from Keychain; transparently migrate & scrub any legacy plaintext UserDefaults entry.
-        var activeLicenseKey = LicenseKeychainStore.load()
-        if activeLicenseKey == nil, let legacyKey = defaults.string(forKey: DefaultsKey.licenseKey) {
-            LicenseKeychainStore.save(legacyKey)
-            defaults.removeObject(forKey: DefaultsKey.licenseKey)
-            activeLicenseKey = legacyKey
-        } else if defaults.string(forKey: DefaultsKey.licenseKey) != nil {
-            defaults.removeObject(forKey: DefaultsKey.licenseKey)
-        }
-        if let savedKey = activeLicenseKey,
-           let payload = LicenseManager.verify(licenseKey: savedKey) {
-            self.licenseState = .licensed(payload: payload, fingerprint: LicenseManager.fingerprint(for: savedKey))
-        }
     }
 
     func toggleSidebar() {
@@ -277,17 +207,17 @@ final class OrmmaAppState {
 
     func bootstrap() async {
         guard databaseFatalError == nil, let database, let indexer else { return }
-        // P0-1: Prewarm CoreML neural bi-encoder & cross-encoder in a low-priority background task
+        // Prewarm CoreML neural bi-encoder & cross-encoder in a low-priority background task
         // so the user's very first search experiences zero cold-load stall.
         CoreMLNeuralPrewarmer.prewarmInBackground()
 
-        // Quarantine any truly crashed `inProgress` files ONCE at startup before any indexing or watching begins (P2-1).
+        // Quarantine any truly crashed `inProgress` files ONCE at startup before any indexing or watching begins.
         _ = try? await database.quarantineInterruptedFiles()
         await applyHistoryRetentionPolicy()
         await refreshLibraryMetadata()
         await refreshFileStatuses()
 
-        // P0-2: Detect if existing indexed files were built with an older embedding model or parser version.
+        // Detect if existing indexed files were built with an older embedding model or parser version.
         await checkPendingIndexUpgrade(showBannerIfNeeded: true)
 
         // Privacy invariant: only probe local Ollama on launch if the user opted in.
@@ -295,9 +225,9 @@ final class OrmmaAppState {
             await detectLocalModels(silent: true)
         }
 
-        // Launch reconciliation via persisted FSEvents ID (PERF-06):
+        // Launch reconciliation via persisted FSEvents ID:
         // - Folders with a persisted lastFSEventId rely on FSEvents replay from that event ID (no 100k tree walk!).
-        // - Folders without a persisted lastFSEventId (e.g. upgraded/initial) run one incremental scan inside `indexingTask` so Stop cancels it (P1-7).
+        // - Folders without a persisted lastFSEventId (e.g. upgraded/initial) run one incremental scan inside `indexingTask` so Stop cancels it.
         let unseededFolders = folders.filter { $0.lastFSEventId == nil }
         startWatchingFolders()
 
@@ -313,8 +243,7 @@ final class OrmmaAppState {
                 for folder in unseededFolders {
                     if Task.isCancelled { break }
                     _ = try? await indexer.indexFolderWithSummary(
-                        folder,
-                        maxDocumentsLimit: self.licenseState.maxDocumentsLimit
+                        folder
                     ) { progress in
                         Task { @MainActor in
                             self.indexProgress = progress
@@ -406,10 +335,6 @@ final class OrmmaAppState {
         fileStatuses.filter { $0.status != .indexed }.count
     }
 
-    var trialLimitSkippedCount: Int {
-        fileStatuses.filter { $0.status == .skippedTrialLimit }.count
-    }
-
     func openSettings(tab: SettingsTab) {
         settingsTab = tab
         NSApp.activate(ignoringOtherApps: true)
@@ -418,7 +343,7 @@ final class OrmmaAppState {
         }
     }
 
-    // MARK: - FSEvents Watcher (PERF-06 targeted incremental updates + queued drain)
+    // MARK: - FSEvents Watcher (targeted incremental updates + queued drain)
 
     private func startWatchingFolders() {
         guard databaseFatalError == nil else { return }
@@ -494,8 +419,7 @@ final class OrmmaAppState {
                 do {
                     _ = try await indexer.indexChangedPaths(
                         item.paths,
-                        in: item.folder,
-                        maxDocumentsLimit: self.licenseState.maxDocumentsLimit
+                        in: item.folder
                     )
                     if eventId > 0 {
                         try? await database.updateFolderFSEventId(folderId: item.folder.id, eventId: eventId)
@@ -535,12 +459,7 @@ final class OrmmaAppState {
     func handleDroppedOrSelectedURLs(_ urls: [URL]) {
         guard databaseFatalError == nil else { return }
 
-        var remaining = urls
-        if let licenseFile = remaining.first(where: { $0.pathExtension.lowercased() == "ormmalicense" }) {
-            activateLicenseFromFile(url: licenseFile)
-            remaining.removeAll { $0 == licenseFile }
-            if remaining.isEmpty { return }
-        }
+        let remaining = urls
 
         var dirURLs: [URL] = []
         var fileURLs: [URL] = []
@@ -566,11 +485,11 @@ final class OrmmaAppState {
             }
         }
         if dirURLs.isEmpty && fileURLs.isEmpty {
-            showBanner(.info, "Drop a folder, a supported document (PDF, note, spreadsheet, slide, email, image), or a .ormmalicense file.")
+            showBanner(.info, "Drop a folder, a supported document (PDF, note, spreadsheet, slide, email, image).")
         }
     }
 
-    /// P1-9: Indexes one or more dropped individual files immediately and focuses the composer on them.
+    /// Indexes one or more dropped individual files immediately and focuses the composer on them.
     func indexAndFocusDroppedFiles(_ fileURLs: [URL]) async {
         guard let database, let indexer, databaseFatalError == nil else { return }
         if isIndexing {
@@ -616,8 +535,7 @@ final class OrmmaAppState {
 
                     _ = try await indexer.indexChangedPaths(
                         [standardizedFile],
-                        in: folder,
-                        maxDocumentsLimit: self.licenseState.maxDocumentsLimit
+                        in: folder
                     )
 
                     if let summary = try await database.fetchDocumentSummary(byPath: standardizedFile),
@@ -659,7 +577,7 @@ final class OrmmaAppState {
         focusSearchTrigger += 1
     }
 
-    /// P2-16: Scopes follow-up questions to the unique documents cited in the current answer.
+    /// Scopes follow-up questions to the unique documents cited in the current answer.
     func focusOnCurrentAnswerCitations() {
         guard let answer = currentAnswer, !answer.citations.isEmpty else { return }
         var seen = Set<Int64>()
@@ -689,7 +607,7 @@ final class OrmmaAppState {
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
         }
         guard !dirURLs.isEmpty else {
-            showBanner(.info, "Drop a folder (or .ormmalicense file) to add it to Ormma.")
+            showBanner(.info, "Drop a folder to add it to Ormma.")
             return
         }
 
@@ -699,7 +617,7 @@ final class OrmmaAppState {
             return
         }
 
-        // Set `isIndexing` synchronously before launching the Task so rapid drops queue cleanly (P1-7).
+        // Set `isIndexing` synchronously before launching the Task so rapid drops queue cleanly.
         isIndexing = true
         indexingTask = Task { [weak self] in
             await self?.runAddAndIndexFolders(dirURLs)
@@ -731,8 +649,7 @@ final class OrmmaAppState {
             do {
                 let folder = try await database.addFolder(path: url.path)
                 let summary = try await indexer.indexFolderWithSummary(
-                    folder,
-                    maxDocumentsLimit: licenseState.maxDocumentsLimit
+                    folder
                 ) { progress in
                     Task { @MainActor in
                         self.indexProgress = progress
@@ -766,13 +683,6 @@ final class OrmmaAppState {
             showBanner(.info, "Indexing stopped. Files indexed so far remain searchable.")
         } else if let protectedName = zeroFileProtectedFolder {
             showBanner(.error, "No readable files found in \(protectedName). macOS may require Full Disk Access in System Settings → Privacy & Security.")
-        } else if trialLimitSkippedCount > 0, case .trial(let limit) = licenseState {
-            showBanner(
-                .info,
-                "Trial limit (\(limit) files) reached · \(trialLimitSkippedCount) \(trialLimitSkippedCount == 1 ? "file" : "files") skipped",
-                actionLabel: "Activate License…",
-                opensLicenseSettings: true
-            )
         } else if !addedNames.isEmpty {
             let issues = totalSkipped + totalFailed
             if issues > 0 {
@@ -867,7 +777,6 @@ final class OrmmaAppState {
                     }
                     let summary = try await indexer.indexFolderWithSummary(
                         folder,
-                        maxDocumentsLimit: self.licenseState.maxDocumentsLimit,
                         forceReindex: shouldForce
                     ) { progress in
                         Task { @MainActor in
@@ -932,7 +841,6 @@ final class OrmmaAppState {
             do {
                 let summary = try await indexer.indexFolderWithSummary(
                     folder,
-                    maxDocumentsLimit: self.licenseState.maxDocumentsLimit,
                     forceReindex: forceReindex
                 ) { progress in
                     Task { @MainActor in
@@ -983,7 +891,7 @@ final class OrmmaAppState {
         let query = (explicitQuestion ?? questionDraft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, databaseFatalError == nil, let answerEngine else { return }
 
-        // P2-16: Preserve previous answer in the scoped follow-up thread when asking within focused documents.
+        // Preserve previous answer in the scoped follow-up thread when asking within focused documents.
         if !focusedDocuments.isEmpty,
            let prior = currentAnswer,
            !threadHistory.contains(where: { $0.id == prior.id }) {
@@ -1137,7 +1045,7 @@ final class OrmmaAppState {
         }
     }
 
-    /// Atomically clears active sidebar/document filters and re-runs `question` without resetting to Home (§6.1).
+    /// Atomically clears active sidebar/document filters and re-runs `question` without resetting to Home.
     func clearFiltersAndRetry(question: String) async {
         selectedFolderId = nil
         selectedKind = nil
@@ -1177,7 +1085,7 @@ final class OrmmaAppState {
         showBanner(.info, "Deleted question from history")
     }
 
-    /// Summary of unreadable files (password-protected, skipped, quarantined, failed) for Not Found coverage (§7.2).
+    /// Summary of unreadable files (password-protected, skipped, quarantined, failed) for Not Found coverage.
     var unreadableCoverageSummary: String? {
         let encrypted = fileStatuses.filter { $0.status == .skippedEncrypted }.count
         let quarantined = fileStatuses.filter { $0.status == .quarantined }.count
@@ -1194,7 +1102,7 @@ final class OrmmaAppState {
         return "\(total) unreadable (\(parts.joined(separator: ", ")))"
     }
 
-    /// Daily MCP access summary for the Trust Console (§7.2).
+    /// Daily MCP access summary for the Trust Console.
     var mcpTodaySummary: String {
         let startOfToday = Calendar.current.startOfDay(for: Date())
         let today = mcpAuditEntries.filter { $0.timestamp >= startOfToday }
@@ -1203,7 +1111,7 @@ final class OrmmaAppState {
         return "\(reqCount) \(reqCount == 1 ? "request" : "requests") today · \(passagesShared) \(passagesShared == 1 ? "passage" : "passages") shared"
     }
 
-    /// One-click emergency revoke of all MCP folder sharing (§7.2).
+    /// One-click emergency revoke of all MCP folder sharing.
     func revokeAllMCPSharing() async {
         guard let database else { return }
         for folder in folders where folder.mcpShared {
@@ -1213,7 +1121,7 @@ final class OrmmaAppState {
         showBanner(.info, "Revoked AI assistant access to all folders")
     }
 
-    /// Exports a structured Evidence Bundle (Markdown or PDF) with verified quotes, paths, locators, and model digest (§7.2).
+    /// Exports a structured Evidence Bundle (Markdown or PDF) with verified quotes, paths, locators, and model digest.
     func exportEvidenceBundle(asPDF: Bool) {
         guard let answer = currentAnswer else { return }
         let panel = NSSavePanel()
@@ -1506,7 +1414,7 @@ final class OrmmaAppState {
     }
 
     /// One-click install: merges the `ormma` MCP server entry cleanly into Claude Desktop or Cursor config JSON
-    /// after writing a `.bak` backup copy and without escaping forward slashes (P2-6).
+    /// after writing a `.bak` backup copy and without escaping forward slashes.
     func installMCPConfig(for client: String) {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let configURL: URL
@@ -1546,7 +1454,7 @@ final class OrmmaAppState {
                         return
                     }
                     root = parsed
-                    // Write a safety backup before modifying the user's existing config file (P2-6).
+                    // Write a safety backup before modifying the user's existing config file.
                     let backupURL = URL(fileURLWithPath: configURL.path + ".bak")
                     try? existingData.write(to: backupURL, options: .atomic)
                 }
@@ -1651,53 +1559,6 @@ final class OrmmaAppState {
         refreshMCPAuditLog()
     }
 
-    // MARK: - Offline Ed25519 License
-
-    func activateLicense() {
-        let key = licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let payload = LicenseManager.verify(licenseKey: key) else {
-            licenseMessageIsError = true
-            licenseMessage = "License signature could not be verified. Paste the complete signed license key or open your .ormmalicense file."
-            return
-        }
-        LicenseKeychainStore.save(key)
-        UserDefaults.standard.removeObject(forKey: DefaultsKey.licenseKey)
-        licenseState = .licensed(payload: payload, fingerprint: LicenseManager.fingerprint(for: key))
-        licenseKeyInput = ""
-        licenseMessageIsError = false
-        licenseMessage = "Verified offline for \(payload.displayNameOrFallback) (\(payload.edition))."
-        showBanner(.success, "Ormma licensed to \(payload.displayNameOrFallback)")
-    }
-
-    func activateLicenseFromFile(url: URL) {
-        guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
-            showBanner(.error, "Could not read license file \(url.lastPathComponent).")
-            return
-        }
-        licenseKeyInput = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        activateLicense()
-    }
-
-    func chooseLicenseFile() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Ormma License File"
-        panel.prompt = "Activate"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            activateLicenseFromFile(url: url)
-        }
-    }
-
-    func clearLicense() {
-        LicenseKeychainStore.delete()
-        UserDefaults.standard.removeObject(forKey: DefaultsKey.licenseKey)
-        licenseState = .trial(documentLimit: LicenseManager.trialDocumentLimit)
-        licenseMessage = nil
-        licenseMessageIsError = false
-    }
-
     // MARK: - Privacy-Safe Diagnostic Report & Delete All Ormma Data
 
     /// Builds a diagnostic summary containing ONLY version, macOS, schema, and aggregate counts — zero filenames, queries, or file content.
@@ -1713,12 +1574,6 @@ final class OrmmaAppState {
         #else
         let arch = "unknown"
         #endif
-        let licenseSummary: String = {
-            switch licenseState {
-            case .trial(let limit): return "Trial (\(limit)-file limit)"
-            case .licensed(let payload, let fp): return "Licensed (\(payload.edition), \(fp))"
-            }
-        }()
         let sharedFolderCount = folders.filter(\.mcpShared).count
         let report = """
         Ormma Diagnostic Report (No filenames, queries, or file text included)
@@ -1730,7 +1585,6 @@ final class OrmmaAppState {
         Passages Indexed:   \(stats.chunkCount)
         Embedder Backend:   \(OnDeviceEmbedder.shared.modelIdentifier)
         Local LLM Enabled:  \(llmConfig.enabled ? "yes" : "no")
-        License Mode:       \(licenseSummary)
         """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
@@ -1766,13 +1620,11 @@ final class OrmmaAppState {
             try? fm.removeItem(atPath: path)
         }
 
-        LicenseKeychainStore.delete()
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: DefaultsKey.llmEnabled)
         defaults.removeObject(forKey: DefaultsKey.llmEndpoint)
         defaults.removeObject(forKey: DefaultsKey.llmModel)
         defaults.removeObject(forKey: DefaultsKey.preferAppleFM)
-        defaults.removeObject(forKey: DefaultsKey.licenseKey)
         defaults.removeObject(forKey: DefaultsKey.historyRetention)
 
         // Reset in-memory state and re-initialize a clean encrypted index
@@ -1791,8 +1643,6 @@ final class OrmmaAppState {
         passageContext = nil
         mcpAuditEntries = []
         llmConfig = LocalLLMConfig()
-        licenseState = .trial(documentLimit: LicenseManager.trialDocumentLimit)
-        licenseMessage = nil
 
         do {
             let freshDB = try OrmmaDatabase(path: dbURL.path)
@@ -1804,73 +1654,6 @@ final class OrmmaAppState {
         } catch {
             self.databaseFatalError = "Could not re-initialize fresh index: \(error.localizedDescription)"
         }
-    }
-
-    // MARK: - Strictly Manual Update Check (Ed25519 Signed Manifest + Origin Check)
-
-    func checkForUpdates() async {
-        guard !isCheckingForUpdates else { return }
-        isCheckingForUpdates = true
-        defer { isCheckingForUpdates = false }
-
-        let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
-        guard let url = URL(string: "https://ormma.app/version.json") else { return }
-
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6.0
-        config.timeoutIntervalForResource = 10.0
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
-
-        let alert = NSAlert()
-        do {
-            let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw URLError(.badServerResponse)
-            }
-            let manifest = try UpdateVerifier.verify(manifestData: data)
-            if Self.isVersion(manifest.version, newerThan: currentVersion) {
-                alert.messageText = "Ormma \(manifest.version) is available"
-                alert.informativeText = "\(manifest.notes)\n\nVerified signature from ormma.app\nDMG SHA-256: \(manifest.sha256)"
-                alert.addButton(withTitle: "Download Update…")
-                alert.addButton(withTitle: "Later")
-                if alert.runModal() == .alertFirstButtonReturn,
-                   UpdateVerifier.isAllowedDownloadURL(manifest.downloadURL),
-                   let dl = URL(string: manifest.downloadURL) {
-                    NSWorkspace.shared.open(dl)
-                }
-            } else {
-                alert.messageText = "Ormma is up to date"
-                alert.informativeText = "You are running Ormma \(currentVersion), the latest verified release."
-                alert.addButton(withTitle: "OK")
-                alert.runModal()
-            }
-        } catch let verifyError as UpdateVerificationError {
-            alert.alertStyle = .warning
-            alert.messageText = "Update verification failed"
-            alert.informativeText = "\(verifyError.localizedDescription) Visit https://ormma.app directly to download updates safely."
-            alert.addButton(withTitle: "OK")
-            alert.runModal()
-        } catch {
-            alert.messageText = "Could not check for updates"
-            alert.informativeText = "Unable to reach ormma.app right now (you are running Ormma \(currentVersion)). Check your network connection or visit https://ormma.app in your browser. Ormma makes no network requests unless you click Check for Updates."
-            alert.addButton(withTitle: "OK")
-            alert.runModal()
-        }
-    }
-
-    private static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
-        let a = candidate.split(separator: ".").map { Int($0) ?? 0 }
-        let b = current.split(separator: ".").map { Int($0) ?? 0 }
-        let count = max(a.count, b.count)
-        for i in 0..<count {
-            let av = i < a.count ? a[i] : 0
-            let bv = i < b.count ? b[i] : 0
-            if av != bv { return av > bv }
-        }
-        return false
     }
 
     // MARK: - Helpers
@@ -1937,7 +1720,6 @@ final class OrmmaAppState {
         _ message: String,
         actionLabel: String? = nil,
         opensLibraryFiles: Bool = false,
-        opensLicenseSettings: Bool = false,
         triggersIndexUpgrade: Bool = false,
         persistent: Bool = false
     ) {
@@ -1947,7 +1729,6 @@ final class OrmmaAppState {
             message: message,
             actionLabel: actionLabel,
             opensLibraryFiles: opensLibraryFiles,
-            opensLicenseSettings: opensLicenseSettings,
             triggersIndexUpgrade: triggersIndexUpgrade
         )
         if kind != .error && !persistent {

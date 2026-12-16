@@ -31,7 +31,6 @@ public actor LibraryIndexer {
     public func addAndIndexFolder(
         at url: URL,
         displayName: String? = nil,
-        maxDocumentsLimit: Int? = nil,
         onProgress: (@Sendable (IndexProgress) -> Void)? = nil
     ) async throws -> IndexedFolder {
         var isDir: ObjCBool = false
@@ -39,12 +38,11 @@ public actor LibraryIndexer {
             throw OrmmaError.invalidPath(url.path)
         }
         let folder = try await database.addFolder(path: url.path, displayName: displayName)
-        _ = try await indexFolderWithSummary(folder, maxDocumentsLimit: maxDocumentsLimit, onProgress: onProgress)
+        _ = try await indexFolderWithSummary(folder, onProgress: onProgress)
         return try await database.fetchFolder(byPath: folder.path) ?? folder
     }
 
     public func indexAllFolders(
-        maxDocumentsLimit: Int? = nil,
         forceReindex: Bool = false,
         onProgress: (@Sendable (IndexProgress) -> Void)? = nil
     ) async throws {
@@ -58,7 +56,6 @@ public actor LibraryIndexer {
             }
             let summary = try await indexFolderWithSummary(
                 folder,
-                maxDocumentsLimit: maxDocumentsLimit,
                 forceReindex: forceReindex,
                 onProgress: onProgress
             )
@@ -78,30 +75,25 @@ public actor LibraryIndexer {
 
     public func indexFolder(
         _ folder: IndexedFolder,
-        maxDocumentsLimit: Int? = nil,
         forceReindex: Bool = false,
         onProgress: (@Sendable (IndexProgress) -> Void)? = nil
     ) async throws {
         _ = try await indexFolderWithSummary(
             folder,
-            maxDocumentsLimit: maxDocumentsLimit,
             forceReindex: forceReindex,
             onProgress: onProgress
         )
     }
 
-    /// Incrementally reconciles ONLY specific paths reported by FSEvents (PERF-06, A7, P2-1) — never scans unchanged folders!
+    /// Incrementally reconciles ONLY specific paths reported by FSEvents — never scans unchanged folders!
     public func indexChangedPaths(
         _ changedPaths: [String],
         in folder: IndexedFolder,
-        maxDocumentsLimit: Int? = nil,
         latestEventId: UInt64? = nil
     ) async throws {
         guard !changedPaths.isEmpty else { return }
         let quarantined = try await database.quarantinedPaths(folderId: folder.id)
         let folderExisting = try await database.existingDocumentFingerprints(folderId: folder.id)
-        let globalExisting = try await database.existingDocumentFingerprintsGlobal()
-        var currentTotalDocs = try await database.fetchStats().documentCount
         let resolvedRoot = URL(fileURLWithPath: folder.path).resolvingSymlinksInPath().standardizedFileURL.path
         let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
 
@@ -134,7 +126,7 @@ public actor LibraryIndexer {
             let stdPath = URL(fileURLWithPath: mappedPath).standardizedFileURL.path
             var isDir: ObjCBool = false
             if !fm.fileExists(atPath: stdPath, isDirectory: &isDir) {
-                // Defer deletion until AFTER rename relinking runs so live renames reuse docId/chunks (P2-1)!
+                // Defer deletion until AFTER rename relinking runs so live renames reuse docId/chunks!
                 vanishedPaths.append(stdPath)
                 continue
             }
@@ -218,19 +210,10 @@ public actor LibraryIndexer {
                 continue
             }
 
-            // Content-hash fast path for renames & duplicates (ARCH-09)!
+            // Content-hash fast path for renames & duplicates!
             if let hash = Self.streamingSHA256(at: fileURL, ext: ext) {
                 let keyedHash = await database.keyedContentHash(hash)
                 let renameSource = missingByHash[keyedHash] ?? missingByHash[hash]
-                let isNewDoc = (renameSource == nil && folderExisting[stdPath] == nil && globalExisting[stdPath] == nil)
-                if let limit = maxDocumentsLimit, isNewDoc, currentTotalDocs >= limit {
-                    try? await database.upsertFileStatus(IndexedFileEntry(
-                        folderId: folder.id, path: stdPath, fileName: fileName,
-                        kind: kind, status: .skippedTrialLimit,
-                        detail: "Trial limit (\(limit) files) reached — activate a license for unlimited files"
-                    ))
-                    continue
-                }
                 if (try? await database.cloneOrRelinkByContentHash(
                     contentHash: hash,
                     targetFolderId: folder.id,
@@ -244,8 +227,6 @@ public actor LibraryIndexer {
                         missingByHash.removeValue(forKey: hash)
                         relinkedOldPaths.insert(old)
                         try? await database.deleteFileStatus(path: old)
-                    } else if isNewDoc {
-                        currentTotalDocs += 1
                     }
                     try? await database.upsertFileStatus(IndexedFileEntry(
                         folderId: folder.id, path: stdPath, fileName: fileName,
@@ -253,19 +234,6 @@ public actor LibraryIndexer {
                     ))
                     continue
                 }
-            }
-
-            // Enforce trial document limit for new files before parsing
-            if let limit = maxDocumentsLimit,
-               folderExisting[stdPath] == nil,
-               globalExisting[stdPath] == nil,
-               currentTotalDocs >= limit {
-                try? await database.upsertFileStatus(IndexedFileEntry(
-                    folderId: folder.id, path: stdPath, fileName: fileName,
-                    kind: kind, status: .skippedTrialLimit,
-                    detail: "Trial limit (\(limit) files) reached — activate a license for unlimited files"
-                ))
-                continue
             }
 
             try? await database.markFileInProgress(folderId: folder.id, path: stdPath, fileName: fileName, kind: kind)
@@ -277,9 +245,6 @@ public actor LibraryIndexer {
             switch outcome {
             case .parsed(let parsed):
                 try await database.upsertDocument(folderId: folder.id, document: parsed.document, chunks: parsed.chunks)
-                if folderExisting[stdPath] == nil && globalExisting[stdPath] == nil {
-                    currentTotalDocs += 1
-                }
                 try? await database.upsertFileStatus(IndexedFileEntry(
                     folderId: folder.id, path: stdPath, fileName: fileName, kind: kind,
                     status: parsed.wasTruncated ? .truncated : .indexed,
@@ -311,7 +276,6 @@ public actor LibraryIndexer {
 
     public func indexFolderWithSummary(
         _ folder: IndexedFolder,
-        maxDocumentsLimit: Int? = nil,
         forceReindex: Bool = false,
         onProgress: (@Sendable (IndexProgress) -> Void)? = nil
     ) async throws -> FolderIndexSummary {
@@ -326,7 +290,6 @@ public actor LibraryIndexer {
         let folderExisting = try await database.existingDocumentFingerprintsHashed(folderId: folder.id)
         let discoveredPathHashes = await database.keyedPathHashes(discovery.supported.map(\.path))
         var globalExistingCache: [String: (id: Int64, folderId: Int64, hash: String, modifiedAt: Double, fileSize: Int64)]?
-        var currentTotalDocs = try await database.fetchStats().documentCount
 
         var seenPathHashes = Set<String>()
         seenPathHashes.reserveCapacity(discovery.supported.count)
@@ -341,7 +304,7 @@ public actor LibraryIndexer {
         var wasCancelled = false
         let total = discovery.supported.count + discovery.unsupported.count + discovery.escapedSymlinks.count
 
-        // 1. Record escaped symlinks (S-5)
+        // 1. Record escaped symlinks
         for escapedURL in discovery.escapedSymlinks {
             let stdPath = escapedURL.standardizedFileURL.path
             let kind = SourceKind.from(fileExtension: escapedURL.pathExtension.lowercased())
@@ -353,7 +316,7 @@ public actor LibraryIndexer {
             ))
         }
 
-        // 2. Record ALL unsupported / audio files so EVERY file has a visible status (SPEC-02, SPEC-03)!
+        // 2. Record ALL unsupported / audio files so EVERY file has a visible status!
         for unsupportedURL in discovery.unsupported {
             let stdPath = unsupportedURL.standardizedFileURL.path
             let ext = unsupportedURL.pathExtension.lowercased()
@@ -466,7 +429,7 @@ public actor LibraryIndexer {
 
             anyFileStatusChanged = true
 
-            // Content-hash fast path (ARCH-09): renames & duplicates reuse existing chunks + int8 embeddings in < 5 ms!
+            // Content-hash fast path: renames & duplicates reuse existing chunks + int8 embeddings in < 5 ms!
             if !forceReindex, (!missingByHash.isEmpty || (globalExistingCache?.isEmpty == false)),
                let hash = Self.streamingSHA256(at: fileURL, ext: ext) {
                 let keyedHash = await database.keyedContentHash(hash)
@@ -581,21 +544,8 @@ public actor LibraryIndexer {
                             folderId: folder.id, path: stdPath, fileName: fileName,
                             kind: kind, status: .indexed, detail: nil
                         )
-                    } else if let limit = maxDocumentsLimit,
-                              folderExisting[pathHash] == nil,
-                              globalExistingCache?[pathHash] == nil,
-                              currentTotalDocs >= limit {
-                        skippedCount += 1
-                        statusEntry = IndexedFileEntry(
-                            folderId: folder.id, path: stdPath, fileName: fileName,
-                            kind: kind, status: .skippedTrialLimit,
-                            detail: "Trial limit (\(limit) files) reached — activate a license for unlimited files"
-                        )
                     } else {
                         docsToUpsert.append((parsed.document, parsed.chunks))
-                        if folderExisting[pathHash] == nil && globalExistingCache?[pathHash] == nil {
-                            currentTotalDocs += 1
-                        }
                         indexedCount += 1
                         statusEntry = IndexedFileEntry(
                             folderId: folder.id, path: stdPath, fileName: fileName,
@@ -638,7 +588,7 @@ public actor LibraryIndexer {
             }
         }
 
-        // Phase 2: populate any deferred semantic embeddings in cancellable, memory-bounded batches (F1, F5).
+        // Phase 2: populate any deferred semantic embeddings in cancellable, memory-bounded batches.
         // Uses 64-chunk batches to saturate batched `[8, L]` CoreML workers cleanly (3-4x Intel throughput).
         if !wasCancelled {
             while !Task.isCancelled {
@@ -748,7 +698,7 @@ public actor LibraryIndexer {
         let modifiedAt: Date?
     }
 
-    /// Discovers ALL non-hidden regular files strictly inside `root` (SPEC-02/SPEC-03 + S-5 symlink containment).
+    /// Discovers ALL non-hidden regular files strictly inside `root` (with symlink containment).
     /// Prefetches fileSize & contentModificationDate in a single enumerator pass for fast 100k unchanged re-scans.
     private func discoverAllFilesSafely(in root: URL) -> (supported: [DiscoveredSupportedFile], unsupported: [URL], escapedSymlinks: [URL]) {
         let fm = FileManager.default

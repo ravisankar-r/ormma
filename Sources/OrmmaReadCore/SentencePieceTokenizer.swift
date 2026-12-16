@@ -380,7 +380,7 @@ public final class SentencePieceTokenizer: @unchecked Sendable {
     }
 
     /// XLM-RoBERTa QA pair encoding (`<s> query </s> </s> passage </s> <pad>...`) preserving exact character offsets
-    /// into `passage` for verbatim multilingual span extraction (P1(c), 1c).
+    /// into `passage` for verbatim multilingual span extraction.
     public func encodePairForQA(
         query: String,
         passage: String,

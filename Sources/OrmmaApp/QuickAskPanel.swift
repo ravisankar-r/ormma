@@ -62,7 +62,7 @@ final class GlobalHotKeyManager {
     }
 }
 
-/// Spotlight/Raycast-style floating Quick-Ask NSPanel accessible anywhere via `⌘⇧Space` or Menu Bar (P1-7).
+/// Spotlight/Raycast-style floating Quick-Ask NSPanel accessible anywhere via `⌘⇧Space` or Menu Bar.
 @MainActor
 final class QuickAskPanelController: NSObject, NSWindowDelegate {
     private final class FloatingPanel: NSPanel {

@@ -6,7 +6,7 @@ private enum MCPError: Error {
 
 /// Model Context Protocol (MCP) JSON-RPC 2.0 handler over Ormma's local SQLite index.
 /// Enforces per-folder sharing (default OFF), session-scoped `read_passage`, relative paths,
-/// prompt-injection provenance & filtering, strict input caps, and local audit logging (P-1, S-4, S-6, P-6).
+/// prompt-injection provenance & filtering, strict input caps, and local audit logging.
 public actor OrmmaMCPHandler {
     private static let supportedProtocolVersions = ["2025-03-26", "2024-11-05"]
     public static let maxQueryCharacters = 2_000
@@ -87,7 +87,7 @@ public actor OrmmaMCPHandler {
             guard let id else { return nil }
             return encodeError(id: id, code: -32602, message: message)
         } catch {
-            // Privacy invariant (P-6): never leak SQL text or local paths in MCP errors.
+            // Privacy invariant: never leak SQL text or local paths in MCP errors.
             guard let id else { return nil }
             return encodeError(id: id, code: -32603, message: "Internal query error")
         }
@@ -353,7 +353,7 @@ public actor OrmmaMCPHandler {
             let cid = try parseRequiredInt64(from: args, key: "chunk_id")
             let window = try parseOptionalInt(from: args, key: "window", defaultValue: 1, range: 0...2)
 
-            // Session-scoped authorization (P-1): clients may only expand chunk_ids returned in THIS session.
+            // Session-scoped authorization: clients may only expand chunk_ids returned in THIS session.
             guard sessionAllowedChunkIds.contains(cid) else {
                 recordAudit(tool: toolName, query: "chunk_id=\(cid)", files: [], allowed: false)
                 return toolError("Access denied: chunk_id \(cid) was not returned by a search in this session.")
@@ -523,7 +523,7 @@ public actor OrmmaMCPHandler {
 
         let effectiveFound = answer.status == .answered && !safeCitations.isEmpty
 
-        // P2: Never throw away found evidence on refusal or topical matches.
+        // Never throw away found evidence on refusal or topical matches.
         // When `ask_library` cannot verify a direct answer, return the top 3 retrieved safe passages
         // explicitly labelled as unverified (`found: false`, `status: "passages"`, `answer: null`, `passages: [...]`)
         // and allow `read_passage` to inspect their `chunk_id`s.
@@ -596,7 +596,7 @@ public actor OrmmaMCPHandler {
         ]
     }
 
-    // MARK: - Prompt-Injection Defense, Provenance & Relative Paths (SEC-05, P-1)
+    // MARK: - Prompt-Injection Defense, Provenance & Relative Paths
 
     public static func looksLikePromptInjection(_ text: String) -> Bool {
         PromptInjectionGuard.containsPromptInjection(text)
@@ -679,7 +679,7 @@ public actor OrmmaMCPHandler {
         ))
     }
 
-    // MARK: - Strict Parameter Validation Helpers (S-6)
+    // MARK: - Strict Parameter Validation Helpers
 
     private func parseSourceKind(from args: [String: Any]) throws -> SourceKind? {
         guard let raw = args["source_kind"] else { return nil }

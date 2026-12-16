@@ -192,7 +192,7 @@ struct SidebarView: View {
         .onChange(of: selection) { _, newSelection in
             guard let newSelection else { return }
             // SwiftUI fires onChange asynchronously on the next tick after programmatic `selection = target`;
-            // compare against `lastSyncedSelection` instead of a synchronous Bool so answer views never disappear (§6.1).
+            // compare against `lastSyncedSelection` instead of a synchronous Bool so answer views never disappear.
             if let synced = lastSyncedSelection, synced == newSelection {
                 lastSyncedSelection = nil
                 return

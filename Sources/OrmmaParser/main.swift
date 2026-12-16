@@ -18,7 +18,7 @@ final class OrmmaParserConnectionHandler: NSObject, OrmmaParserXPCProtocol, @unc
         lock.unlock()
         task?.cancel()
         if terminateIfHung && task != nil {
-            // S2: If the host invalidated the connection due to timeout while a native C/PDFKit call is stuck,
+            // If the host invalidated the connection due to timeout while a native C/PDFKit call is stuck,
             // exit cleanly so launchd respawns a fresh worker for the next file rather than leaking CPU/RAM.
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
                 Darwin._exit(0)
@@ -89,7 +89,7 @@ final class OrmmaParserServiceDelegate: NSObject, NSXPCListenerDelegate, @unchec
 @main
 struct OrmmaParserMain {
     static func main() {
-        // S2: Apply defensive CPU & descriptor caps inside the sandboxed XPC parser process
+        // Apply defensive CPU & descriptor caps inside the sandboxed XPC parser process
         // so hostile/zip-bomb/infinite-loop documents cannot hang or exhaust host resources.
         var cpuLimit = rlimit(rlim_cur: 90, rlim_max: 120)
         _ = setrlimit(RLIMIT_CPU, &cpuLimit)

@@ -59,12 +59,12 @@ public enum SampleLibraryGenerator {
         // 3. Email (.eml) — Kyoto Trip Reservation
         let kyotoEmail = """
         From: Maya Nair <maya.nair@example.org>
-        To: Ravi <ravi@example.org>
+        To: Tomas <tomas@example.org>
         Subject: Re: Kyoto Autumn Trip — Ryokan Confirmation
         Date: Tue, 14 Oct 2025 09:42:10 +0900
         Content-Type: text/plain; charset=utf-8
 
-        Hi Ravi,
+        Hi Tomas,
 
         Good news — Tawaraya Inn confirmed our two rooms in Higashiyama for November 12 to November 15.
 
@@ -104,7 +104,7 @@ public enum SampleLibraryGenerator {
         WEBVTT
 
         00:00:08.000 --> 00:00:18.000
-        Ravi: Thanks for jumping on, Dr. Lin. Before we talk about the roast curve, quick question on the new grinder dial.
+        Tomas: Thanks for jumping on, Dr. Lin. Before we talk about the roast curve, quick question on the new grinder dial.
 
         00:00:19.000 --> 00:00:34.000
         Dr. Lin: For the washed Ethiopian beans, tighten the espresso grind adjustment by two micro-clicks finer — from setting 14 down to 12 — and keep brew temperature steady at 93 degrees Celsius.
@@ -113,7 +113,7 @@ public enum SampleLibraryGenerator {
         Dr. Lin: That brings extraction time right into the 29-second window and removes the sour finish we noticed last Tuesday.
 
         00:01:02.000 --> 00:01:20.000
-        Ravi: Got it, setting 12 at 93 degrees Celsius for 29 seconds. I will log that in the workshop notebook before Saturday's tasting.
+        Tomas: Got it, setting 12 at 93 degrees Celsius for 29 seconds. I will log that in the workshop notebook before Saturday's tasting.
         """
         try transcriptVTT.write(to: root.appendingPathComponent("Coffee-Dial-In-Call.vtt"), atomically: true, encoding: .utf8)
 

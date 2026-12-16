@@ -15,26 +15,14 @@ ENTITLEMENTS_DIR="$ROOT_DIR/scripts/entitlements"
 VERSION="${ORMMA_VERSION:-1.0.0}"
 BUILD_NUMBER="${ORMMA_BUILD_NUMBER:-3}"
 UNIVERSAL=true
-CREATE_DMG=false
-PRODUCTION=false
 
 for arg in "$@"; do
     case "$arg" in
         --universal) UNIVERSAL=true ;;
         --host-only) UNIVERSAL=false ;;
-        --dmg) CREATE_DMG=true ;;
-        --production) PRODUCTION=true ;;
         *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
 done
-
-# S3: Production / Developer ID builds MUST provide real Ed25519 keys — never fall back to dev keys.
-if [[ "$PRODUCTION" == true || -n "${DEVELOPER_ID:-}" ]]; then
-    if [[ -z "${ORMMA_LICENSE_PUBLIC_KEY:-}" || -z "${ORMMA_UPDATE_PUBLIC_KEY:-}" ]]; then
-        echo "ERROR: Production / signed builds require ORMMA_LICENSE_PUBLIC_KEY and ORMMA_UPDATE_PUBLIC_KEY." >&2
-        exit 1
-    fi
-fi
 
 # S1: Strip developer workspace & username paths from shipped binaries via -file-prefix-map.
 SWIFT_EXTRA_FLAGS=(
@@ -107,7 +95,7 @@ if [[ -d "$ROOT_DIR/Models/OrmmaBiEncoder.mlmodelc" && -d "$ROOT_DIR/Models/Ormm
     [[ -f "$ROOT_DIR/Models/manifest.json" ]] && cp "$ROOT_DIR/Models/manifest.json" "$RESOURCES_DIR/Models/manifest.json"
 fi
 
-# Sandboxed XPC parser service Info.plist (SEC-04)
+# Sandboxed XPC parser service Info.plist
 cat > "$XPC_CONTENTS/Info.plist" <<XPCPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -167,7 +155,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>CFBundleVersion</key>
     <string>${BUILD_NUMBER}</string>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2026 Ormma. All rights reserved.</string>
+    <string>Copyright © 2026 Ravisankar. MIT License.</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSApplicationCategoryType</key>
@@ -176,15 +164,6 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
-    <key>CFBundleDocumentTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeName</key>
-            <string>Ormma License File</string>
-            <key>CFBundleTypeExtensions</key>
-            <array>
-                <string>ormmalicense</string>
-            </array>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
         </dict>
@@ -194,23 +173,21 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
-    <key>OrmmaLicensePublicKey</key>
-    <string>${ORMMA_LICENSE_PUBLIC_KEY:-DEV_PLACEHOLDER_UNSET}</string>
-    <key>OrmmaUpdatePublicKey</key>
-    <string>${ORMMA_UPDATE_PUBLIC_KEY:-DEV_PLACEHOLDER_UNSET}</string>
 </dict>
 </plist>
 PLIST
 
-# Sign each executable individually (inside-out, NEVER --deep) with Hardened Runtime + per-target entitlements (DIST-02).
-if [[ -n "${DEVELOPER_ID:-}" ]]; then
-    echo "==> Signing executables individually with Developer ID (${DEVELOPER_ID}) + Hardened Runtime..."
-    SIGN_IDENTITY="$DEVELOPER_ID"
-    SIGN_FLAGS=(--force --options runtime --timestamp)
+# Sign each executable individually (inside-out, NEVER --deep) with Hardened Runtime + per-target entitlements.
+# Default is ad-hoc signing, which needs no Apple developer account. Optionally set SIGN_IDENTITY to a
+# signing identity from your keychain (for example a "Developer ID Application: ..." name). This script does
+# not notarise.
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+SIGN_FLAGS=(--force --options runtime)
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "==> Ad-hoc signing executables individually with Hardened Runtime..."
 else
-    echo "==> Ad-hoc signing executables individually with Hardened Runtime (set DEVELOPER_ID + NOTARY_KEYCHAIN_PROFILE for distribution)..."
-    SIGN_IDENTITY="-"
-    SIGN_FLAGS=(--force --options runtime)
+    echo "==> Signing executables individually with identity '${SIGN_IDENTITY}' + Hardened Runtime..."
+    SIGN_FLAGS+=(--timestamp)
 fi
 
 codesign "${SIGN_FLAGS[@]}" --entitlements "$ENTITLEMENTS_DIR/OrmmaParser.entitlements" --sign "$SIGN_IDENTITY" "$XPC_DIR"
@@ -228,34 +205,6 @@ fi
 if otool -L "$MACOS_DIR/ormma-mcp" | grep -q "CFNetwork"; then
     echo "ERROR: ormma-mcp unexpectedly links CFNetwork!" >&2
     exit 1
-fi
-
-if [[ -n "${DEVELOPER_ID:-}" && -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
-    echo "==> Submitting to Apple Notary Service..."
-    ZIP_PATH="$DIST_DIR/Ormma-notarize.zip"
-    ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
-    xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait
-    xcrun stapler staple "$APP_DIR"
-    rm -f "$ZIP_PATH"
-fi
-
-if [[ "$CREATE_DMG" == true ]]; then
-    DMG_PATH="$DIST_DIR/Ormma-${VERSION}.dmg"
-    DMG_STAGE="$DIST_DIR/dmg-stage"
-    echo "==> Creating drag-to-Applications DMG at ${DMG_PATH}..."
-    rm -rf "$DMG_STAGE" "$DMG_PATH"
-    mkdir -p "$DMG_STAGE"
-    ditto "$APP_DIR" "$DMG_STAGE/Ormma.app"
-    ln -s /Applications "$DMG_STAGE/Applications"
-    hdiutil create -volname "Ormma" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
-    rm -rf "$DMG_STAGE"
-    if [[ -n "${DEVELOPER_ID:-}" ]]; then
-        codesign --force --timestamp --sign "$DEVELOPER_ID" "$DMG_PATH"
-        if [[ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
-            xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait
-            xcrun stapler staple "$DMG_PATH"
-        fi
-    fi
 fi
 
 echo "==> Done! Universal app bundle ready at: $APP_DIR"

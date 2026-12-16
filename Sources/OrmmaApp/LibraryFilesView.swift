@@ -104,14 +104,6 @@ struct LibraryFilesView: View {
             Divider()
 
             HStack {
-                if state.trialLimitSkippedCount > 0 {
-                    Button("Activate License…") {
-                        dismiss()
-                        state.openSettings(tab: .license)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(OrmmaTheme.accent)
-                }
                 Spacer()
                 Button("Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)

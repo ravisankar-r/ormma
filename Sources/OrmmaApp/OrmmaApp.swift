@@ -193,41 +193,16 @@ struct OrmmaApp: App {
                     state.openSettings(tab: .mcp)
                 }
 
-                Button("License & Offline Activation…") {
-                    state.openSettings(tab: .license)
-                }
-
-                Divider()
-
-                Button("Security & Format Documentation (ormma.app)") {
-                    if let url = URL(string: "https://ormma.app/security.html") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-
-                Button("Privacy Policy (ormma.app)") {
-                    if let url = URL(string: "https://ormma.app/privacy.html") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-
                 Divider()
 
                 Button("Copy Diagnostic Report") {
                     state.copyDiagnosticReport()
                 }
 
-                Button("Check for Updates…") {
-                    Task { await state.checkForUpdates() }
-                }
-                .disabled(state.isCheckingForUpdates)
-
                 Divider()
 
-                Button("Contact Support (support@ormma.app)") {
-                    if let url = URL(string: "mailto:support@ormma.app?subject=Ormma%20Support") {
-                        NSWorkspace.shared.open(url)
-                    }
+                Button("Ormma on GitHub") {
+                    NSWorkspace.shared.open(ProjectLinks.repository)
                 }
             }
         }
@@ -283,4 +258,9 @@ struct OrmmaApp: App {
             }
         }
     }
+}
+
+/// Project links shown in the app. Set the repository URL here once.
+enum ProjectLinks {
+    static let repository = URL(string: "https://github.com/OWNER/ormma")!
 }

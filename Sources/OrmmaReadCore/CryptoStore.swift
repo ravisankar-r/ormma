@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 
 /// Per-database at-rest encryption (AES-256-GCM), streaming compression (ZLIB), and keyed HMAC-SHA256
-/// blind indexing for contentless FTS5 so zero plaintext document text exists in `index.sqlite` (PRIV-08, PERF-17).
+/// blind indexing for contentless FTS5 so zero plaintext document text exists in `index.sqlite`.
 public final class IndexCryptoStore: @unchecked Sendable {
     private let encryptionKey: SymmetricKey
     private let ftsHmacKey: SymmetricKey
@@ -41,7 +41,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
                 let dir = keyURL.deletingLastPathComponent()
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-                // Atomic 0600 exclusive create (P0-3): never silently ignores failure and safely handles concurrent creation.
+                // Atomic 0600 exclusive create: never silently ignores failure and safely handles concurrent creation.
                 let fd = Darwin.open(keyURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
                 if fd >= 0 {
                     defer { Darwin.close(fd) }
@@ -92,7 +92,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
         )
     }
 
-    /// Computes a keyed HMAC-SHA256 hex digest for file content hashes or path uniqueness lookups (S4),
+    /// Computes a keyed HMAC-SHA256 hex digest for file content hashes or path uniqueness lookups,
     /// preventing an attacker with a copy of `index.sqlite` from confirming known files by unkeyed SHA-256.
     public func keyedMetadataHash(_ input: String) -> String {
         let mac = HMAC<SHA256>.authenticationCode(for: Data(input.utf8), using: metadataHmacKey)
@@ -138,7 +138,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
         return Data(SymmetricKey(size: .bits256).withUnsafeBytes { Array($0) })
     }
 
-    // MARK: - Key Verification Canary (P0-3)
+    // MARK: - Key Verification Canary
 
     public func makeKeyCanary() throws -> String {
         let encrypted = try encryptText(Self.keyCanaryPlaintext, compress: false)
@@ -185,7 +185,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
     }
 
     public func decryptText(_ blob: Data) -> String? {
-        // Minimum valid AES-GCM blob for empty plaintext: 1 flag + 12 nonce + 0 ciphertext + 16 tag = 29 bytes (P2-3).
+        // Minimum valid AES-GCM blob for empty plaintext: 1 flag + 12 nonce + 0 ciphertext + 16 tag = 29 bytes.
         guard blob.count >= 29 else { return nil }
         let flag = blob[blob.startIndex]
         let combined = blob.dropFirst()
@@ -220,7 +220,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
     // MARK: - Keyed HMAC-SHA256 Blind Indexing for Contentless FTS5 (Zero Plaintext Tokens)
 
     /// Maps a single normalized token (any language/script) into a deterministic ASCII blind-index token.
-    /// Memoized in memory (F5) with a stack-style byte buffer to cut indexing HMAC overhead by ~5-8x.
+    /// Memoized in memory with a stack-style byte buffer to cut indexing HMAC overhead by ~5-8x.
     public func blindToken(for normalizedToken: String) -> String {
         cacheLock.lock()
         if let cached = blindTokenCache[normalizedToken] {
@@ -250,7 +250,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
         return token
     }
 
-    /// Blind-indexed FTS5 scope tokens for in-index folder/kind filtering (P1-1).
+    /// Blind-indexed FTS5 scope tokens for in-index folder/kind filtering.
     public func scopeToken(folderId: Int64) -> String {
         blindToken(for: "scope:folder:\(folderId)")
     }
@@ -349,7 +349,7 @@ public final class IndexCryptoStore: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // MARK: - Streaming ZLIB Compression / Decompression (Zero 64x Cap Data Loss — P0-2)
+    // MARK: - Streaming ZLIB Compression / Decompression (Zero 64x Cap Data Loss)
 
     private static func zlibCompress(_ input: Data) -> Data? {
         guard !input.isEmpty else { return input }
