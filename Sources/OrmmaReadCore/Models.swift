@@ -692,7 +692,7 @@ public struct LocalLLMConfig: Codable, Hashable, Sendable {
         enabled: Bool = false,
         endpointURL: String = "http://127.0.0.1:11434",
         modelName: String = "qwen2.5:3b",
-        preferAppleFoundationModels: Bool = true
+        preferAppleFoundationModels: Bool = false
     ) {
         self.enabled = enabled
         self.endpointURL = endpointURL
@@ -709,7 +709,7 @@ public struct LocalLLMConfig: Codable, Hashable, Sendable {
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         self.endpointURL = try c.decodeIfPresent(String.self, forKey: .endpointURL) ?? "http://127.0.0.1:11434"
         self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "qwen2.5:3b"
-        self.preferAppleFoundationModels = try c.decodeIfPresent(Bool.self, forKey: .preferAppleFoundationModels) ?? true
+        self.preferAppleFoundationModels = try c.decodeIfPresent(Bool.self, forKey: .preferAppleFoundationModels) ?? false
     }
 
     /// Privacy invariant: local LLM requests may ONLY target loopback addresses.

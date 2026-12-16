@@ -407,6 +407,18 @@ final class OrmmaCoreTests: XCTestCase {
         XCTAssertTrue(histAfter.isEmpty, "History entries citing a removed folder must be purged")
     }
 
+    // MARK: - Apple Foundation Models are opt-in
+
+    func testAppleFoundationModelsAreOffByDefault() throws {
+        XCTAssertFalse(LocalLLMConfig().preferAppleFoundationModels)
+        let decoded = try JSONDecoder().decode(LocalLLMConfig.self, from: Data("{}".utf8))
+        XCTAssertFalse(decoded.preferAppleFoundationModels)
+        // The setting is kept: it can still be switched on by hand.
+        XCTAssertTrue(LocalLLMConfig(preferAppleFoundationModels: true).preferAppleFoundationModels)
+        let explicit = try JSONDecoder().decode(LocalLLMConfig.self, from: Data(#"{"preferAppleFoundationModels":true}"#.utf8))
+        XCTAssertTrue(explicit.preferAppleFoundationModels)
+    }
+
     // MARK: - Privacy & Loopback Invariants (M9)
 
     func testLocalLLMLoopbackAndCloudModelPrivacyInvariants() {
