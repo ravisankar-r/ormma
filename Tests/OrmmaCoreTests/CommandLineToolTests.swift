@@ -122,6 +122,24 @@ final class CommandLineToolTests: XCTestCase {
         XCTAssertTrue(shared.isEmpty, "the refused share command must not have changed the index")
     }
 
+    /// Core ML can print diagnostics to stdout. `--json` output must still be one clean JSON document.
+    func testSearchJSONIsNotPollutedByLibraryOutput() async throws {
+        _ = try ormmaBinary()
+        let folder = tempDir.appendingPathComponent("kilns", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "The pottery kiln elements were replaced on 4 March 2024.".write(
+            to: folder.appendingPathComponent("kiln.md"), atomically: true, encoding: .utf8
+        )
+        do {
+            let db = try OrmmaDatabase(path: databasePath)
+            _ = try await LibraryIndexer(database: db).addAndIndexFolder(at: folder)
+        }
+        let result = try run(["search", "kiln elements replaced", "--json", "--db", databasePath])
+        XCTAssertEqual(result.status, 0, result.err)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.out.utf8)) as? [String: Any], result.out)
+        XCTAssertEqual(object["count"] as? Int, 1)
+    }
+
     func testMCPConfigPrintsValidJSONWithRealPaths() throws {
         let binary = try ormmaBinary()
         let sibling = binary.deletingLastPathComponent().appendingPathComponent("ormma-mcp").path

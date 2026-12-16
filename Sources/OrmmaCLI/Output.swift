@@ -5,8 +5,9 @@ func printErr(_ text: String) {
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
 
+/// Real output. Goes through `CleanStdout` so Core ML diagnostics cannot end up inside `--json` output.
 func printOut(_ text: String) {
-    FileHandle.standardOutput.write(Data((text + "\n").utf8))
+    CleanStdout.handle.write(Data((text + "\n").utf8))
 }
 
 /// JSON with stable key order and unescaped slashes, so output is easy to read and to diff.

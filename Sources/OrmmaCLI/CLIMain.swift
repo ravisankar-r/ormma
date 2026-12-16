@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OrmmaReadCore
 
 let usageText = """
 ormma: index folders on this Mac and ask questions about them.
@@ -31,6 +32,7 @@ Exit codes: 0 ok, 1 error, 2 usage error, 3 the index is in use by the app or an
 @main
 struct OrmmaCLI {
     static func main() async {
+        _ = CleanStdout.handle // from here on, stray library output goes to stderr
         var args = Array(CommandLine.arguments.dropFirst())
         guard let command = args.first else {
             printErr(usageText)

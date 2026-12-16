@@ -9,6 +9,8 @@ struct OrmmaMCPMain {
     private static let maxLineBytes = 1_048_576 // 1 MB per JSON-RPC message
 
     static func main() async {
+        // Protocol output goes through a private copy of stdout; anything else a library prints goes to stderr.
+        let protocolOut = CleanStdout.handle
         var dbPath: String?
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--db") {
@@ -20,7 +22,7 @@ struct OrmmaMCPMain {
         }
 
         if args.contains("--version") {
-            FileHandle.standardOutput.write(Data("ormma-mcp 1.0.0\n".utf8))
+            protocolOut.write(Data("ormma-mcp 1.0.0\n".utf8))
             return
         }
 
@@ -34,7 +36,7 @@ struct OrmmaMCPMain {
             Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (1 MB max request line).
             Only folders explicitly marked "Share with AI assistants" in Ormma are accessible.
             """
-            FileHandle.standardOutput.write(Data((help + "\n").utf8))
+            protocolOut.write(Data((help + "\n").utf8))
             return
         }
 
@@ -47,7 +49,7 @@ struct OrmmaMCPMain {
         }
 
         let handler = OrmmaMCPHandler(database: database, enforceSharingPolicy: true)
-        let stdout = FileHandle.standardOutput
+        let stdout = protocolOut
 
         // Prewarm lightweight BiEncoder in the background at startup (while client sends initialize/tools/list)
         // so the first search_passages query avoids cold CoreML initialization latency (< 1 s at 100k passages).
