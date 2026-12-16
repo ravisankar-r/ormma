@@ -75,9 +75,14 @@ let package = Package(
             name: "OrmmaParser",
             dependencies: ["OrmmaCore"]
         ),
+        // Pure scoring logic for `ormma-eval devset` (Foundation only).
+        .target(
+            name: "OrmmaEvalKit",
+            dependencies: []
+        ),
         .executableTarget(
             name: "OrmmaEval",
-            dependencies: ["OrmmaCore", "OrmmaLLM"]
+            dependencies: ["OrmmaCore", "OrmmaLLM", "OrmmaEvalKit"]
         ),
         .executableTarget(
             name: "OrmmaStress",
@@ -85,7 +90,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OrmmaCoreTests",
-            dependencies: ["OrmmaCore", "OrmmaLLM"]
+            dependencies: ["OrmmaCore", "OrmmaLLM", "OrmmaEvalKit"]
         )
     ]
 )

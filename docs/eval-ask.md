@@ -67,3 +67,42 @@ Deciding rules: `extractive_answered`, `no_grounded_candidates_relevant_passages
 - For `notFound` the deciding rule names the stage; the cause is in `gates` and `gate_counts`.
 - The `mcp` payload excludes anything `ormma-mcp` adds outside `ask_library` (audit log, session chunk ids).
 - The Quick Ask panel does not write traces.
+
+# `ormma-eval devset`: score the answer path on an external dev set
+
+```
+ormma-eval devset --devset <dir> --out <dir> [--mode app|mcp] [--generator none|ollama|apple]
+                  [--compare <earlier out dir>] [--cache <dir>]
+```
+
+`<dir>` is the dev set (`corpus/`, `questions.jsonl`, `MANIFEST.sha256`). It is only read, never copied into the repo.
+Rules for using it: do not add code, word lists or tests keyed to its questions or documents.
+
+1. **Index** `corpus/` with `LibraryIndexer` (the app's indexer) into `<cache>/index-<key>/`. `--cache` defaults to
+   `$TMPDIR/ormma-devset-cache`. The key hashes `MANIFEST.sha256`, the parser and chunker versions and the embedding
+   model id; if all match, the index is reused. A fresh index prints its time on stderr and in `summary.json`.
+   Indexing the 44 MB corpus took about 38 minutes on the development Mac (Core ML embedding of about 11,000 chunks).
+2. **Ask** every question through the same path as `ask` (`--mode`, `--generator` mean the same), with a trace bound.
+3. **Score.** Answered means payload status `answered`. A fact is present when it, or one of its alternatives, is in the
+   answer text or a shown citation quote, after lowercasing, folding Unicode quotes, dashes and spaces, and removing
+   thousands separators (`,` `.` thin space, space between a digit and exactly three digits).
+   - Answer question: correct = answered, all facts present, no forbidden fact in the answer text, and a citation from a
+     gold file (when gold files are listed).
+   - Abstain question: correct = not answered; `false_answer` = answered.
+   - `wrong_answer` (extra field): an answer question that was answered but is not correct.
+4. **Coverage@k** (k = 1, 3, 5, 10, 18): all required facts appear in the union of the top-k retrieved passages that come
+   from gold files. Retrieval is the first search in the trace (the question itself). Chunk text comes from the index.
+5. **Stage split**, for each wrong answer question, first failing stage:
+   1. facts are not anywhere in the index;
+   2. facts are not in the gold passages handed to the answer step (`reader_input`; retrieval hits if none);
+   3. the reader's spans (best and runner-up) never contain all facts;
+   4. the reader had them, but gates or selection lost them;
+   5. (extra) the facts were in the shown answer, but a forbidden fact or a missing gold citation made it wrong.
+
+Output in `--out`: `results.jsonl` (per question: id, category, expect, status, correct, false_answer, wrong_answer,
+false_refusal, deciding_rule, stage, coverage_rank, latency_s), `summary.json`, `summary.md`, and `traces.jsonl`
+(the full trace per question, for diagnosis; it contains passage text, so keep it out of the repo).
+With `--compare`, `summary.*` also list questions gained, lost and new false answers against the earlier run.
+
+Scoring code: `Sources/OrmmaEvalKit/DevsetScoring.swift` (pure, unit-tested in `Tests/OrmmaCoreTests/DevsetScoringTests.swift`).
+Command: `Sources/OrmmaEval/DevsetCommand.swift`.

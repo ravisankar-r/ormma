@@ -67,6 +67,9 @@ struct OrmmaEvalMain {
         if args.count > 1 && args[1] == "ask" {
             exit(await AskCommand.run(Array(args.dropFirst(2))))
         }
+        if args.count > 1 && args[1] == "devset" {
+            exit(await DevsetCommand.run(Array(args.dropFirst(2))))
+        }
         let jsonOutput = args.contains("--json")
         if args.contains("--bench-100k") {
             await run100kScaleBenchmark()
