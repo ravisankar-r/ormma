@@ -34,7 +34,7 @@ scripts/build-app.sh --host-only
 open dist/Ormma.app
 ```
 
-`fetch-models.sh` downloads the prebuilt Core ML models (about 260 MB) into `Models/`. It checks every file against `Models/manifest.json` and stops if anything does not match. If you cannot download them, see [Getting the models](#getting-the-models).
+`fetch-models.sh` downloads the prebuilt Core ML models (a zip of about 240 MB) into `Models/`. It checks every file against `Models/manifest.json` and stops if anything does not match. If you cannot download them, see [Getting the models](#getting-the-models).
 
 `build-app.sh` builds in release mode, which takes a while the first time. It signs the app with an ad-hoc signature. You need no Apple developer account.
 
@@ -252,7 +252,7 @@ ormma-eval ask --db <index.sqlite> --questions <in.jsonl> --out <out.jsonl>
 ormma-eval devset --devset <dir> --out <dir>
 ```
 
-The smoke test checks that the answer path did not break. Its questions were written together with the code, so it says nothing about accuracy. `ask` and `devset` are documented in [docs/eval-ask.md](docs/eval-ask.md).
+Build it with `swift build -c release --product ormma-eval`. The smoke test (no arguments) checks that the answer path did not break. Its questions were written together with the code, so it says nothing about accuracy. `ask` and `devset` are documented in [docs/eval-ask.md](docs/eval-ask.md).
 
 ### Environment variables
 

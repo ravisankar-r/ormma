@@ -17,7 +17,7 @@ All notable changes to Ormma are documented in this file.
 
 ### Fixed
 - `ormma-mcp` no longer lets Core ML's diagnostics (a line starting `E5RT encountered an STL exception`) reach stdout, where it could break strict MCP clients. Standard output is now reserved for protocol output; stray library output goes to stderr. The same applies to `ormma --json`.
-- The `ormma` leftovers from the clean-up run: the `export-coreml-models.py` docstring now names the real default reader (`xlmr`), the `Theme.swift` comment no longer mentions licence keys, and internal finding codes are gone from test messages.
+- Leftovers from the clean-up run: the `export-coreml-models.py` docstring now names the real default reader (`xlmr`), the `Theme.swift` comment no longer mentions licence keys, and internal finding codes are gone from test messages.
 
 ### Changed
 - Model integrity hashes moved out of Swift source into `Models/manifest.json` (`files` and `bundle_digest`). `ModelIntegrity.swift` now only reads that manifest. The export script no longer edits any Swift file. `bundle_digest` is unchanged (`6ebe6685b38c7c05`), so existing indexes and caches stay valid. `scripts/build-app.sh` verifies the models before building and again after bundling, and fails if `Models/` is missing.
