@@ -359,7 +359,7 @@ struct SettingsView: View {
                                 state.llmConfig.modelName = newVal
                                 state.saveLLMConfig()
                             }
-                        ), prompt: Text("qwen2.5:3b"))
+                        ), prompt: Text("qwen3:4b-instruct-2507"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.callout, design: .monospaced))

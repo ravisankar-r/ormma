@@ -197,7 +197,7 @@ final class OrmmaAppState {
 
         let defaults = UserDefaults.standard
         let savedEndpoint = defaults.string(forKey: DefaultsKey.llmEndpoint) ?? "http://127.0.0.1:11434"
-        let savedModel = defaults.string(forKey: DefaultsKey.llmModel) ?? "qwen2.5:3b"
+        let savedModel = defaults.string(forKey: DefaultsKey.llmModel) ?? "qwen3:4b-instruct-2507"
         let savedEnabled = defaults.bool(forKey: DefaultsKey.llmEnabled)
         let savedPreferFM = defaults.object(forKey: DefaultsKey.preferAppleFM) == nil ? false : defaults.bool(forKey: DefaultsKey.preferAppleFM)
         self.llmConfig = LocalLLMConfig(

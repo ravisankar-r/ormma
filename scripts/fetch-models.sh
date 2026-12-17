@@ -88,6 +88,8 @@ mkdir -p "$MODELS_DIR"
 for item in "$STAGE"/* "$STAGE"/.[!.]*; do
     [[ -e "$item" ]] || continue
     name="$(basename "$item")"
+    # The notices file ships in the zip for people who unpack it by hand. The repo already has its own copy.
+    [[ "$name" == "THIRD_PARTY_NOTICES.md" ]] && continue
     rm -rf "${MODELS_DIR:?}/$name"
     mv "$item" "$MODELS_DIR/$name"
 done

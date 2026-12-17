@@ -10,7 +10,14 @@ Ormma is a Mac app and a command-line tool. It indexes folders of your own files
 
 ## Status
 
-Search finds the right document well.
+Measured on the dev set (202 questions over 75 public documents) with the built-in reader and no local model ([docs/devset-baseline-v1.md](docs/devset-baseline-v1.md)):
+
+- The passages holding the answer are among the top 5 search results for about 6 in 10 questions.
+- Built-in answers are right for 33 of 157 answerable questions (21%).
+- It correctly says "not found" for 42 of 45 unanswerable questions.
+- It gives a wrong answer to an unanswerable question 3 times in 202.
+
+No local model has been measured on the dev set yet, so there are no numbers for them.
 
 Written answers are weaker. They come from a small extractive reader, or from your own local model. Today they are right for only a minority of hard questions. A new answer step is in progress. See [ROADMAP.md](ROADMAP.md).
 
@@ -94,10 +101,10 @@ Start one of these servers. Then open **Settings, Local Model**, press **Detect*
 
 ```bash
 ollama serve
-ollama pull qwen2.5:3b
+ollama pull qwen3:4b-instruct-2507
 ```
 
-If the Ollama app is already running, skip `ollama serve`. The model name is the one you pulled. Ormma pre-fills `qwen2.5:3b`.
+If the Ollama app is already running, skip `ollama serve`. The model name is the one you pulled. Ormma pre-fills `qwen3:4b-instruct-2507`.
 
 **LM Studio.** Kind: OpenAI-compatible. URL: `http://127.0.0.1:1234/v1`.
 
@@ -228,7 +235,7 @@ ormma mcp-config claude-code|cursor|claude-desktop
 - `ask` uses no local model unless you choose one: `--generator ollama|openai|apple`, with `--endpoint <url>` and `--model <name>`. `--generator openai` needs both. `--allow-local-network` allows a private address. `--use-app-settings` uses the local model saved in the app's settings.
 
   ```bash
-  ormma ask "What did the kiln repair cost?" --generator openai --endpoint http://127.0.0.1:8080/v1 --model my-model
+  ormma ask "What is the notice period in my lease?" --generator openai --endpoint http://127.0.0.1:8080/v1 --model my-model
   ```
 
 - **One writer at a time.** While the app runs, it owns the index. `add`, `remove`, `share` and `reindex` then stop with exit code 3 and change nothing. The same happens if another `ormma` command is writing. `list`, `search`, `ask` and `mcp-config` still work. Quit the app to use the writing commands. The lock is the file `index.sqlite.lock` next to the index.
@@ -355,9 +362,9 @@ strings ~/Library/Application\ Support/Ormma/index.sqlite | grep -i "a phrase fr
 
 ## Evaluate it yourself
 
-`ormma-eval devset` indexes a set of documents, asks every question, scores the answers and writes a report. The public dev set will be published alongside the repository.
+`ormma-eval devset` indexes a set of documents, asks every question, scores the answers and writes a report. The public dev set is not published yet. It will be linked here.
 
-Dev set location: `DEVSET_LOCATION_TO_BE_ADDED`
+`ormma-eval devset` works with any folder laid out the same way: `corpus/`, `questions.jsonl` and `MANIFEST.sha256`. The `questions.jsonl` format is described in [docs/eval-ask.md](docs/eval-ask.md#devset-questions-format).
 
 ```bash
 swift build -c release --product ormma-eval

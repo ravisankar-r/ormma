@@ -706,7 +706,7 @@ public struct LocalLLMConfig: Codable, Hashable, Sendable {
     public init(
         enabled: Bool = false,
         endpointURL: String = "http://127.0.0.1:11434",
-        modelName: String = "qwen2.5:3b",
+        modelName: String = "qwen3:4b-instruct-2507",
         preferAppleFoundationModels: Bool = false,
         serverKind: LocalModelServerKind = .ollama,
         allowLocalNetwork: Bool = false
@@ -727,7 +727,7 @@ public struct LocalLLMConfig: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         self.endpointURL = try c.decodeIfPresent(String.self, forKey: .endpointURL) ?? "http://127.0.0.1:11434"
-        self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "qwen2.5:3b"
+        self.modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "qwen3:4b-instruct-2507"
         self.preferAppleFoundationModels = try c.decodeIfPresent(Bool.self, forKey: .preferAppleFoundationModels) ?? false
         self.serverKind = try c.decodeIfPresent(LocalModelServerKind.self, forKey: .serverKind) ?? .ollama
         self.allowLocalNetwork = try c.decodeIfPresent(Bool.self, forKey: .allowLocalNetwork) ?? false

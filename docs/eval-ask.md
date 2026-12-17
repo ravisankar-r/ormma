@@ -22,7 +22,7 @@ ormma-eval ask --db <index.sqlite> --questions <in.jsonl> --out <out.jsonl> \
   and searches every folder. `--generator none` (default) passes no generator. `ollama`, `openai` and `apple`
   pass a `LocalLLMClient` with the matching `LocalLLMConfig`. `openai` means any OpenAI-compatible local server
   and needs `--endpoint <url>` (loopback only) and `--model <name>`; `ollama` takes the same two flags as optional
-  overrides of `http://127.0.0.1:11434` and `qwen2.5:3b`.
+  overrides of `http://127.0.0.1:11434` and `qwen3:4b-instruct-2507`.
 - Apple Foundation Models are off by default (`LocalLLMConfig.preferAppleFoundationModels == false`).
   `--generator apple` turns them on for the run.
 
@@ -81,6 +81,22 @@ ormma-eval devset --devset <dir> --out <dir> [--mode app|mcp] [--generator none|
 
 `<dir>` is the dev set (`corpus/`, `questions.jsonl`, `MANIFEST.sha256`). It is only read, never copied into the repo.
 Rules for using it: do not add code, word lists or tests keyed to its questions or documents.
+
+### Devset questions format
+
+`questions.jsonl` has one JSON object per line:
+
+| Field | Meaning |
+|---|---|
+| `id` | Question id (string). |
+| `category` | Free-text label used for the per-category table (for example `direct`). |
+| `expect` | `"answer"` or anything else (treated as an abstain question: the right result is "not found"). |
+| `question` | The question text. |
+| `required_facts` | List. Each item is a string, or a list of alternative strings (any one counts). All items must be present. Optional. |
+| `forbidden_facts` | List of strings that must not appear in the answer text. Optional. |
+| `gold_sources` | List of `{"file": "<path under corpus/>", ...}`. The answer must cite one of these files, and coverage counts only passages from them. Other keys such as `locator` are ignored. Optional. |
+
+`MANIFEST.sha256` is a list of `<sha256>  <relative path>` lines for the corpus files. Ormma hashes the file to key the index cache; it does not check the individual files.
 
 1. **Index** `corpus/` with `LibraryIndexer` (the app's indexer) into `<cache>/index-<key>/`. `--cache` defaults to
    `$TMPDIR/ormma-devset-cache`. The key hashes `MANIFEST.sha256`, the parser and chunker versions and the embedding

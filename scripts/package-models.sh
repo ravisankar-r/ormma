@@ -3,7 +3,7 @@
 #
 #   scripts/package-models.sh [output.zip]      default: dist/ormma-models-<digest>.zip
 #
-# Checks Models/ against Models/manifest.json first, then prints the zip's SHA-256
+# Checks Models/ against Models/manifest.json first, adds THIRD_PARTY_NOTICES.md to the zip, then prints the zip's SHA-256
 # and the two places to update.
 set -euo pipefail
 
@@ -32,6 +32,9 @@ for d in OrmmaBiEncoder.mlmodelc OrmmaQAReader.mlmodelc; do
     [[ -d "$d" ]] && ITEMS+=("$d")
 done
 zip -q -r -X "$OUT" "${ITEMS[@]}"
+# THIRD_PARTY_NOTICES.md goes in too: the zip redistributes converted weights. It is not listed in manifest.json,
+# and the verifier only checks files the manifest lists. -j puts it at the top level of the zip.
+zip -q -X -j "$OUT" "$ROOT_DIR/THIRD_PARTY_NOTICES.md"
 
 SHA="$(shasum -a 256 "$OUT" | cut -d' ' -f1)"
 SIZE="$(du -h "$OUT" | cut -f1)"
