@@ -396,7 +396,7 @@ The dev set directory holds `corpus/`, `questions.jsonl` and `MANIFEST.sha256`. 
 Ormma has no installer and no background service. To remove it:
 
 1. **Quit the app**, then delete `Ormma.app`.
-2. **Delete the data folder:** `rm -r ~/Library/Application Support/Ormma/`. It holds the index, the hidden key (`.index.sqlite.key`), the lock, the audit log and the sample library.
+2. **Delete the data folder:** `rm -r ~/Library/"Application Support"/Ormma`. It holds the index, the hidden key (`.index.sqlite.key`), the lock, the audit log and the sample library.
 3. **Delete saved settings:** `defaults delete app.ormma.mac`.
 4. **Delete the Keychain item, only if you saved an API key for a local model server:** `security delete-generic-password -s app.ormma.mac.local-model-server`. It reports an error if there is no such item.
 5. **Remove Ormma from your MCP clients.** For Claude Code run `claude mcp remove ormma`. For Cursor and Claude Desktop, delete the `ormma` entry under `mcpServers` in their config files.
