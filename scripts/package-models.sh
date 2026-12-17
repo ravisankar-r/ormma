@@ -43,11 +43,13 @@ cat <<MSG
 Zip:     $OUT ($SIZE)
 SHA-256: $SHA
 
-Next steps (Ravi):
+Next steps (maintainer):
   1. Attach the zip to a GitHub release on ravisankar-r/ormma.
   2. In scripts/fetch-models.sh set:
        RELEASE_TAG="<the release tag>"
        ASSET_NAME="$(basename "$OUT")"
        MODELS_ZIP_SHA256="$SHA"
   3. Commit scripts/fetch-models.sh.
+
+When you publish a new models zip, update these three values (RELEASE_TAG, ASSET_NAME, MODELS_ZIP_SHA256).
 MSG

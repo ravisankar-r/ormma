@@ -9,11 +9,11 @@
 # Every file is then checked against the manifest.json inside the zip. Nothing is installed if a check fails.
 set -euo pipefail
 
-# ---- Release settings. Ravi: fill in the two TODO values and the pinned SHA-256 after `scripts/package-models.sh`. ----
+# ---- Release that holds the prebuilt models, and the zip's pinned SHA-256. ----
 REPO="ravisankar-r/ormma"
-RELEASE_TAG="TODO-release-tag"
-ASSET_NAME="TODO-asset-name.zip"
-MODELS_ZIP_SHA256="TODO-sha256-of-the-zip"
+RELEASE_TAG="models-v1"
+ASSET_NAME="ormma-models-6ebe6685b38c7c05.zip"
+MODELS_ZIP_SHA256="bc5ac07d1a6c6fb3b5eceb9239ab6a90e3d1c4b532734b67fe4a37d1d5919a7b"
 # ----------------------------------------------------------------------------------------------------------------------
 RELEASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ASSET_NAME}"
 
@@ -39,15 +39,10 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 if [[ -n "$FROM_ZIP" ]]; then
     [[ -f "$FROM_ZIP" ]] || { echo "No such file: $FROM_ZIP" >&2; exit 1; }
     ZIP="$FROM_ZIP"
-    if [[ -z "$EXPECTED_SHA" && "$MODELS_ZIP_SHA256" != TODO-* ]]; then
+    if [[ -z "$EXPECTED_SHA" ]]; then
         EXPECTED_SHA="$MODELS_ZIP_SHA256"
     fi
 else
-    if [[ "$RELEASE_TAG" == TODO-* || "$ASSET_NAME" == TODO-* || "$MODELS_ZIP_SHA256" == TODO-* ]]; then
-        echo "fetch-models.sh is not configured yet: RELEASE_TAG, ASSET_NAME and MODELS_ZIP_SHA256 are placeholders." >&2
-        echo "Use --from <models.zip>, or export the models yourself with scripts/export-models.sh." >&2
-        exit 1
-    fi
     EXPECTED_SHA="$MODELS_ZIP_SHA256"
     ZIP="$WORK_DIR/models.zip"
     echo "==> Downloading $RELEASE_URL"

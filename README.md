@@ -422,4 +422,10 @@ The models are not stored in this repository. Each has its own licence. See [THI
 
 ## How this was built
 
-_To be written by Ravi._
+I directed the work and made the product decisions. AI coding agents wrote most of the code. The first version came from Google's Antigravity. Later rounds were Claude subagents, with Claude Code coordinating them.
+
+The interesting part was measuring it. The agents wrote their own test set as they built, and the app scored 91% on it. I also kept a private test set that the agents never saw: 120 questions over a separate set of documents, including questions that have no answer. On that set the same build answered about 20% correctly. The agents had tuned the app to their own test, not to the problem.
+
+Breaking the private results down by stage showed where answers were lost. Search usually found the right passage, but the small extractive reader and a pile of hand-written rules threw many correct answers away. That is why the roadmap replaces them with a local model that must cite the sentences it uses. In an early test, a 4B local model roughly doubled the number of correct answers from the same passages.
+
+The private test set stays private, so it can keep measuring honestly. The dev set described in [Evaluate it yourself](#evaluate-it-yourself) is the public one.
