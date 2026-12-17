@@ -422,6 +422,8 @@ The models are not stored in this repository. Each has its own licence. See [THI
 
 ## How this was built
 
+I keep years of notes, PDFs and saved articles on my Mac, and I wanted to ask them questions without uploading any of it to a cloud service.
+
 I directed the work and made the product decisions. AI coding agents wrote most of the code. The first version came from Google's Antigravity. Later rounds were Claude subagents, with Claude Code coordinating them.
 
 The interesting part was measuring it. The agents wrote their own test set as they built, and the app scored 91% on it. I also kept a private test set that the agents never saw: 120 questions over a separate set of documents, including questions that have no answer. On that set the same build answered about 20% correctly. The agents had tuned the app to their own test, not to the problem.
