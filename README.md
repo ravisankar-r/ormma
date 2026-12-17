@@ -10,7 +10,7 @@ Ask questions of your own files. Answers quote the file, page and line, or say "
 <!-- screenshot: docs/images/ormma-answer.png -->
 
 > [!NOTE]
-> Early, spare-time project. Search is solid. Written answers are right about 21% of the time on the dev set today. See [Status](#status).
+> Early, spare-time project. Search finds the passage with the answer for about 6 in 10 questions, but written answers are right only about 21% of the time on the dev set today. See [Status](#status).
 
 ## What it does
 
