@@ -13,7 +13,7 @@ Ormma is built so your files stay on your Mac.
 - Ormma opens your original files **read-only** and never modifies or moves them.
 - Ormma stores its local search index in `~/Library/Application Support/Ormma/`:
   - `index.sqlite`: AES-256-GCM encrypted document text, metadata, history, and HMAC-SHA256 blind-indexed search tokens (file permissions `0600`, excluded from Time Machine backups).
-  - `index.sqlite.key`: 256-bit local encryption key generated on your Mac (`0600`, excluded from Time Machine backups).
+  - `.index.sqlite.key` (a hidden file): 256-bit local encryption key generated on your Mac (`0600`, excluded from Time Machine backups).
   - `mcp-audit.jsonl`: Local append-only log of MCP requests made by AI assistants you explicitly connect (`0600`, excluded from Time Machine backups).
 - Removing a folder in Ormma deletes its indexed passages and purges history entries referencing its files, then runs `VACUUM` and SQLite `secure_delete`.
 

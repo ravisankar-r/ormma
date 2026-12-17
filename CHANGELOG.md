@@ -5,7 +5,8 @@ All notable changes to Ormma are documented in this file.
 ## [Unreleased]
 
 ### Added
-- `ormma`, a command-line tool on the same index as the app: `add`, `remove`, `share`, `list`, `reindex`, `search`, `ask` and `mcp-config` for Claude Code, Cursor and Claude Desktop. Every command takes `--db`; most take `--json`. A file that cannot be parsed is skipped with a reason. `ormma` is also copied into `Ormma.app/Contents/MacOS/`.
+- GitHub Actions CI on Apple Silicon (`.github/workflows/ci.yml`), a bundle-layout check in `build-app.sh`, `ORMMA_BUNDLE_ID` and `ORMMA_ALLOW_NO_MODELS` build options, and an Uninstall section in the README.
+- `ormma`, a command-line tool on the same index as the app: `add`, `remove`, `share`, `list`, `reindex`, `search`, `ask` and `mcp-config` for Claude Code, Cursor and Claude Desktop. Every command takes `--db`; most take `--json`. A file that cannot be parsed is skipped with a reason. `ormma` is also copied into `Ormma.app/Contents/Helpers/`.
 - A write lock (`index.sqlite.lock`). The app holds it while it runs. `ormma add`, `remove`, `share` and `reindex` refuse to write while the app, or another `ormma` command, holds it (exit code 3, nothing changed). Reading commands are unaffected.
 - `scripts/fetch-models.sh` (download the prebuilt models from the GitHub release, or `--from` a local zip, with a pinned zip SHA-256 and a per-file check against the manifest), `scripts/export-models.sh` (virtualenv with pinned packages, `--dry-run`), `scripts/package-models.sh` (zip `Models/` for a release) and `scripts/requirements-models.txt` (versions untested).
 - A new README, and `docs/architecture.md`.
@@ -16,6 +17,7 @@ All notable changes to Ormma are documented in this file.
 - `ormma-eval ask` and `ormma-eval devset` accept `--generator openai --endpoint <url> --model <name>`.
 
 ### Fixed
+- The app bundle's main executable was the CLI on case-insensitive volumes. The CLI now lives in `Contents/Helpers/ormma`.
 - `ormma-mcp` no longer lets Core ML's diagnostics (a line starting `E5RT encountered an STL exception`) reach stdout, where it could break strict MCP clients. Standard output is now reserved for protocol output; stray library output goes to stderr. The same applies to `ormma --json`.
 - Leftovers from the clean-up run: the `export-coreml-models.py` docstring now names the real default reader (`xlmr`), the `Theme.swift` comment no longer mentions licence keys, and internal finding codes are gone from test messages.
 

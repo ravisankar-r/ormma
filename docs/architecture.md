@@ -45,7 +45,7 @@ The split keeps risk where it belongs. `ormma-mcp` and `OrmmaParser` link no net
 
 `OrmmaReadCore`
 - `Database.swift`: the SQLite store (`OrmmaDatabase`, an actor). Schema, migrations, folders, documents, chunks, FTS, vectors, history.
-- `CryptoStore.swift`: the per-install key (`index.sqlite.key`), AES-256-GCM, and the keyed hashes used for blind search.
+- `CryptoStore.swift`: the per-install key (`.index.sqlite.key`, a hidden file), AES-256-GCM, and the keyed hashes used for blind search.
 - `IndexWriteLock.swift`: the lock that keeps the app and `ormma` from writing at the same time.
 - `Embedder.swift`, `NeuralModels.swift`, `SentencePieceTokenizer.swift`, `WordPieceTokenizer.swift`: the Core ML bi-encoder and reader, their tokenisers, and the built-in fallback.
 - `ModelIntegrity.swift`: reads `Models/manifest.json`.

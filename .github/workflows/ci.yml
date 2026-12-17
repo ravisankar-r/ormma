@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode (Swift 6.1 or later)
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app || sudo xcode-select -s /Applications/Xcode_16.3.app
+          swift --version
+          swift --version 2>&1 | grep -Eq 'Swift version (6\.[1-9]|[7-9]\.)'
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test # Model tests skip when Models/ is missing
+
+      - name: Build the app bundle without models and check its layout
+        env:
+          ORMMA_ALLOW_NO_MODELS: "1"
+        run: scripts/build-app.sh --host-only

@@ -640,13 +640,13 @@ public actor OrmmaDatabase {
                 guard self.crypto.verifyKeyCanary(canary) else {
                     sqlite3_close(handle)
                     throw OrmmaError.databaseOpenFailed(
-                        "Encryption key file is missing or does not match this index database. Restore index.sqlite.key or delete the index to rebuild."
+                        "Encryption key file is missing or does not match this index database. Restore the hidden file .index.sqlite.key or delete the index to rebuild."
                     )
                 }
             } else if foundVersion >= 3 && self.crypto.createdNewKeyFile && Self.hasAnyDocumentsStatic(db: handle!) {
                 sqlite3_close(handle)
                 throw OrmmaError.databaseOpenFailed(
-                    "Encryption key file was missing for an existing encrypted index database. Restore index.sqlite.key or delete the index to rebuild."
+                    "Encryption key file was missing for an existing encrypted index database. Restore the hidden file .index.sqlite.key or delete the index to rebuild."
                 )
             }
         }

@@ -341,8 +341,13 @@ enum Commands {
     private static func findMCPServer() throws -> String {
         let exe = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0]))
             .resolvingSymlinksInPath()
-        let candidate = exe.deletingLastPathComponent().appendingPathComponent("ormma-mcp").path
-        guard FileManager.default.isExecutableFile(atPath: candidate) else {
+        // Next to this tool (a swift build), or in Contents/MacOS when this tool is Contents/Helpers/ormma in the app bundle.
+        let dir = exe.deletingLastPathComponent()
+        let candidates = [
+            dir.appendingPathComponent("ormma-mcp").path,
+            dir.deletingLastPathComponent().appendingPathComponent("MacOS/ormma-mcp").path,
+        ]
+        guard let candidate = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw CLIError("ormma-mcp was not found next to \(tildePath(exe.path)). Build it: swift build -c release --product ormma-mcp")
         }
         return candidate

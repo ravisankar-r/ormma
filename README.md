@@ -1,5 +1,7 @@
 # Ormma
 
+[![CI](https://github.com/ravisankar-r/ormma/actions/workflows/ci.yml/badge.svg)](https://github.com/ravisankar-r/ormma/actions/workflows/ci.yml)
+
 Ormma is a Mac app and a command-line tool. It indexes folders of your own files on your Mac. You ask a question. It finds the passage that answers it and shows the file, page and line. If your files do not support an answer, it says "not found".
 
 - Nothing leaves your Mac. The index and the models are local.
@@ -19,7 +21,7 @@ Measured on the dev set (202 questions over 75 public documents) with the built-
 
 No local model has been measured on the dev set yet, so there are no numbers for them.
 
-Written answers are weaker. They come from a small extractive reader, or from your own local model. Today they are right for only a minority of hard questions. A new answer step is in progress. See [ROADMAP.md](ROADMAP.md).
+Written answers are the weak part: a new answer step that uses a local model and cites sentences is in progress (see [ROADMAP.md](ROADMAP.md)).
 
 Ormma is a spare-time project. Expect rough edges.
 
@@ -160,7 +162,7 @@ swift build -c release --product ormma-mcp
 export PATH="$PWD/.build/release:$PATH"
 ```
 
-Or use the copies inside the app bundle: `dist/Ormma.app/Contents/MacOS/ormma` and `ormma-mcp`.
+Or use the copies inside the app bundle: `dist/Ormma.app/Contents/Helpers/ormma` and `dist/Ormma.app/Contents/MacOS/ormma-mcp`.
 
 **2. Index a folder and share it.**
 
@@ -331,7 +333,7 @@ A file that takes too long to parse is cut off. At most 40 pages of one PDF go t
 **Where data is stored.** In `~/Library/Application Support/Ormma/`:
 
 - `index.sqlite`: the encrypted index.
-- `index.sqlite.key`: the 256-bit key. Mode 0600, excluded from Time Machine.
+- `.index.sqlite.key`: the 256-bit key. It is a hidden file (the name starts with a dot), so use `ls -a` or press Command-Shift-. in Finder to see it. Mode 0600, excluded from Time Machine.
 - `index.sqlite.lock`: the write lock described above.
 - `mcp-audit.jsonl`: the encrypted audit log.
 
@@ -388,6 +390,19 @@ The dev set directory holds `corpus/`, `questions.jsonl` and `MANIFEST.sha256`. 
 **A line starting `E5RT encountered an STL exception` on stderr.** It comes from Core ML, not from Ormma. `ormma` and `ormma-mcp` send it to stderr, so `--json` output and the MCP stream stay clean. Answers were unaffected in our tests.
 
 **Intel Macs are slower.** On Intel, Core ML runs on the CPU. The first load of the models can take a very long time while Core ML compiles them (more than 15 minutes on one Intel Mac). Later loads were much faster. An answer then takes several seconds. Indexing a large folder takes a long time.
+
+## Uninstall
+
+Ormma has no installer and no background service. To remove it:
+
+1. **Quit the app**, then delete `Ormma.app`.
+2. **Delete the data folder:** `rm -r ~/Library/Application Support/Ormma/`. It holds the index, the hidden key (`.index.sqlite.key`), the lock, the audit log and the sample library.
+3. **Delete saved settings:** `defaults delete app.ormma.mac`.
+4. **Delete the Keychain item, only if you saved an API key for a local model server:** `security delete-generic-password -s app.ormma.mac.local-model-server`. It reports an error if there is no such item.
+5. **Remove Ormma from your MCP clients.** For Claude Code run `claude mcp remove ormma`. For Cursor and Claude Desktop, delete the `ormma` entry under `mcpServers` in their config files.
+6. **If you built from source,** delete the build folders: `rm -r .build dist` in the repository.
+
+Your own files are never changed by Ormma, so there is nothing to restore.
 
 ## Contributing
 

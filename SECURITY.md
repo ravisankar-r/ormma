@@ -6,7 +6,7 @@ Ormma treats local files, emails, and saved web pages as untrusted input and mak
 
 | Layer | Protection |
 | --- | --- |
-| **Encryption at rest** | All stored document text, titles, authors, locators, and question history are encrypted with AES-256-GCM (`CryptoKit`) using a per-install 256-bit key (`index.sqlite.key`, created atomically with `O_CREAT \| O_EXCL` at mode `0600`). |
+| **Encryption at rest** | All stored document text, titles, authors, locators, and question history are encrypted with AES-256-GCM (`CryptoKit`) using a per-install 256-bit key (`.index.sqlite.key`, a hidden file, created atomically with `O_CREAT \| O_EXCL` at mode `0600`). |
 | **Blind FTS5 index** | Full-text search uses SQLite contentless FTS5 (`content=''`, `contentless_delete=1`, `secure-delete=1`) storing only keyed HMAC-SHA256 tokens. Running `strings` on `index.sqlite` reveals no document plaintext. |
 | **Sandboxed parsing** | Untrusted files (PDF, HTML, WebArchive, DOCX, RTF, RTFD, EML, EMLX) are parsed inside `OrmmaParser.xpc`, signed with `com.apple.security.app-sandbox = true` and **no** network or filesystem entitlements. It receives only a read-only `FileHandle`. If XPC crashes or times out (30s cap), Ormma fails closed and never falls back to unsandboxed parsing. |
 | **Hidden-text & injection defense** | HTML/CSS hidden-text stripping removes `display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, white/transparent text, `clip`/`clip-path`, off-screen elements, `height:0; overflow:hidden`, and HTML `hidden` attributes (including CSS comment & HTML entity obfuscations). PDF extraction filters invisible render mode `3`, white-on-white, and micro-font text. `PromptInjectionGuard` strips adversarial directives (including zero-width Unicode obfuscations) before grounding or MCP output. |
@@ -15,7 +15,7 @@ Ormma treats local files, emails, and saved web pages as untrusted input and mak
 | **Governed MCP (`ormma-mcp`)** | Opens `index.sqlite` strictly read-only (`SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON`), enforces per-folder opt-in (default OFF), exposes relative paths only, restricts `read_passage` to chunk IDs returned in the same session, and appends every call atomically to `mcp-audit.jsonl`. |
 
 ### Threat Model Note: Local Key File
-Ormma stores its 256-bit key in `index.sqlite.key` (mode `0600`, excluded from Time Machine backups) rather than the macOS Keychain, so the separate `ormma-mcp` helper can run headlessly without repeated Keychain prompts.
+Ormma stores its 256-bit key in `.index.sqlite.key` (a hidden file, mode `0600`, excluded from Time Machine backups) rather than the macOS Keychain, so the separate `ormma-mcp` helper can run headlessly without repeated Keychain prompts.
 
 The key sits **next to** the encrypted index, in the same folder. That protects against partial copies (for example, someone obtaining only `index.sqlite`) and against plaintext leaking into `strings`, Spotlight or backups of the index file alone. It does **not** protect against anyone or any process that can read the whole `~/Library/Application Support/Ormma/` folder: with both files they can decrypt the index. Ormma assumes your macOS user account is trusted, and relies on FileVault and your account permissions for the rest.
 
