@@ -7,7 +7,7 @@ Ask questions of your own files. Answers quote the file, page and line, or say "
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-lightgrey)
 ![Swift 6.1](https://img.shields.io/badge/Swift-6.1-orange)
 
-<!-- screenshot: docs/images/ormma-answer.png -->
+![Ormma answering a question with a verified quote from a text file, cited by file and line](docs/images/ormma-answer.png)
 
 > [!NOTE]
 > Early, spare-time project. Search finds the passage with the answer for about 6 in 10 questions, but written answers are right only about 21% of the time on the dev set today. See [Status](#status).
