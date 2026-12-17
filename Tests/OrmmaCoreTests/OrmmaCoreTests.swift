@@ -28,7 +28,15 @@ final class OrmmaCoreTests: XCTestCase {
 
     // MARK: - Sample Library End-to-End
 
+    /// Skips the calling test when the Core ML models are not installed (Models/ holds only manifest.json).
+    private func requireCoreMLModels() throws {
+        guard CoreMLBiEncoder.shared.isAvailable && CoreMLExtractiveQAReader.shared.isAvailable else {
+            throw XCTSkip("needs the Core ML models (run scripts/fetch-models.sh)")
+        }
+    }
+
     func testSampleLibraryMultiFormatIndexingAndCitations() async throws {
+        try requireCoreMLModels()
         let sampleDir = tempDir.appendingPathComponent("Sample", isDirectory: true)
         try SampleLibraryGenerator.createSampleLibrary(at: sampleDir)
 
@@ -1507,6 +1515,7 @@ final class OrmmaCoreTests: XCTestCase {
     }
 
     func testThreeStateGroundingExploratoryRelevantPassagesVsRefusal() async throws {
+        try requireCoreMLModels()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ormma-3state-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2502,6 +2511,7 @@ final class OrmmaCoreTests: XCTestCase {
 
     /// Answer quality: value kind, subject and period must match the question; otherwise refuse or show passages.
     func testAnswerValueKindSubjectAndPeriodChecks() async throws {
+        try requireCoreMLModels()
         let dir = tempDir.appendingPathComponent("AnswerQuality", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try """
@@ -2587,6 +2597,7 @@ final class OrmmaCoreTests: XCTestCase {
     }
 
     func testMultilingualQAPeriodStrictnessAndAudioCoverage() async throws {
+        try requireCoreMLModels()
         let workDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ormma-v2-multi-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)

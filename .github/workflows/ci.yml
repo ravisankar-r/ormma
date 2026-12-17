@@ -6,10 +6,15 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-test:
+  test-without-models:
     runs-on: macos-15 # Apple Silicon
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -23,9 +28,57 @@ jobs:
         run: swift build
 
       - name: Test
-        run: swift test # Model tests skip when Models/ is missing
+        run: swift test # Model tests skip when the models are not installed
 
       - name: Build the app bundle without models and check its layout
         env:
           ORMMA_ALLOW_NO_MODELS: "1"
+        run: scripts/build-app.sh --host-only
+
+  test-with-models:
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode (Swift 6.1 or later)
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app || sudo xcode-select -s /Applications/Xcode_16.3.app
+          swift --version
+          swift --version 2>&1 | grep -Eq 'Swift version (6\.[1-9]|[7-9]\.)'
+
+      - name: Read the pinned models checksum
+        id: pin
+        run: |
+          sha=$(sed -n 's/^MODELS_ZIP_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' scripts/fetch-models.sh)
+          [ -n "$sha" ] || { echo "No pinned SHA-256 in scripts/fetch-models.sh" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the models zip
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ormma-models-cache
+          key: ormma-models-${{ steps.pin.outputs.sha }}
+
+      - name: Download the models zip
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ormma-models-cache"
+          gh release download models-v1 -R ${{ github.repository }} -p 'ormma-models-*.zip' -D "$RUNNER_TEMP/ormma-models-cache"
+
+      - name: Install the models (checks the pinned SHA-256)
+        run: scripts/fetch-models.sh --from "$RUNNER_TEMP"/ormma-models-cache/ormma-models-*.zip
+
+      - name: Build
+        run: swift build
+
+      - name: Test (full suite, with models)
+        run: swift test
+
+      - name: Build the app bundle with models and check its layout
         run: scripts/build-app.sh --host-only
