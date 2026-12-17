@@ -126,3 +126,19 @@ With `--compare`, `summary.*` also list questions gained, lost and new false ans
 
 Scoring code: `Sources/OrmmaEvalKit/DevsetScoring.swift` (pure, unit-tested in `Tests/OrmmaCoreTests/DevsetScoringTests.swift`).
 Command: `Sources/OrmmaEval/DevsetCommand.swift`.
+
+## Evaluate it yourself (short version)
+
+`ormma-eval devset` indexes a set of documents, asks every question, scores the answers and writes a report. The public dev set is not published yet. It will be linked here.
+
+`ormma-eval devset` works with any folder laid out the same way: `corpus/`, `questions.jsonl` and `MANIFEST.sha256`. The `questions.jsonl` format is described in [Devset questions format](#devset-questions-format).
+
+```bash
+swift build -c release --product ormma-eval
+.build/release/ormma-eval devset --devset <dev set directory> --out /tmp/ormma-devset-run
+```
+
+- The dev set directory holds `corpus/`, `questions.jsonl` and `MANIFEST.sha256`. It is only read.
+- The first run indexes the corpus, which took about 38 minutes on an Intel Mac. The questions then take about 25 minutes.
+- Pass `--cache <dir>` to keep the index between runs, and `--compare <earlier out dir>` to see which answers changed.
+- The report goes to `--out`: `results.jsonl`, `summary.json`, `summary.md` and `traces.jsonl`.
